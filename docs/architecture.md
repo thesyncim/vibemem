@@ -1,0 +1,118 @@
+# Architecture
+
+`vibemem` provides off-heap memory allocation in pure Go with zero `unsafe` imports, zero CGO, and a single external dependency (`golang.org/x/sys`). On Unix platforms, backing memory comes from anonymous `mmap` mappings outside the Go garbage-collected heap. On non-Unix platforms (`!unix`), allocation falls back to Go byte slices while preserving identical API semantics.
+
+## Sharded Magazines
+
+`Allocator` partitions small and medium allocations across `NumShards = 32` independent shards (`allocShard`):
+
+- Each `allocShard` contains `NumSizeClasses = 15` `classBin` instances, each protected by its own `sync.Mutex` and padded (`[56]byte`) to isolate hot bin state across cache lines.
+- Each `allocShard` holds its own atomic `liveObjects`, `liveBytes`, `totalAllocs`, `totalFrees`, and `doubleFrees` counters with trailing `[88]byte` padding, eliminating cross-core counter cache-line bouncing on `Alloc`/`Free`. `Stats()` aggregates shard counters on read.
+- Callers on pinned event loops or reactors use `AllocWithShard(shard, size)` / `AcquireWithShard(shard, size)` directly.
+- General callers (`Alloc` / `Acquire`) select a shard via a `sync.Pool` storing pointers to pre-allocated `shardToken` entries inside `Allocator`. Because `sync.Pool` maintains per-P private slots, steady-state shard selection performs zero heap allocations and avoids global atomic contention.
+
+## Size Classes and Extent Geometry
+
+Requests in `[1, MaxSizeClassBytes]` (`1..1,048,576` B) map to one of 15 power-of-two size classes in O(1) via `bits.Len(uint(size - 1))`. Requests exceeding `MaxSizeClassBytes` bypass extent bins and use direct anonymous `mmap` mappings tracked in `largeTable`.
+
+| Class | Slot Size | Extent Size | Slots / Extent |
+| ---: | ---: | ---: | ---: |
+| 0 | 64 B | 256 KiB | 4,096 |
+| 1 | 128 B | 256 KiB | 2,048 |
+| 2 | 256 B | 256 KiB | 1,024 |
+| 3 | 512 B | 256 KiB | 512 |
+| 4 | 1 KiB | 256 KiB | 256 |
+| 5 | 2 KiB | 256 KiB | 128 |
+| 6 | 4 KiB | 256 KiB | 64 |
+| 7 | 8 KiB | 256 KiB | 32 |
+| 8 | 16 KiB | 512 KiB | 32 |
+| 9 | 32 KiB | 512 KiB | 16 |
+| 10 | 64 KiB | 1 MiB | 16 |
+| 11 | 128 KiB | 1 MiB | 8 |
+| 12 | 256 KiB | 1 MiB | 4 |
+| 13 | 512 KiB | 2 MiB | 4 |
+| 14 | 1 MiB | 2 MiB | 2 |
+
+Every extent size is a multiple of 256 KiB, aligning cleanly with both 4 KiB (Linux) and 16 KiB (Apple Silicon) OS page sizes.
+
+Each `extent` maintains:
+
+- `data []byte` — backing anonymous `mmap` mapping (contains no Go pointers, invisible to GC).
+- `free []uint16` — LIFO stack of free slot indices.
+- `freeBits []uint64` — exact 1-bit-per-slot free bitmap (`1` = free, `0` = live).
+- `gens []uint32` — monotonic 25-bit generation counter per slot (range `1..33,554,431`; wraps past `0`).
+- `reqSizes []uint32` — exact requested byte length per slot so `Bytes(h)` returns the clipped slice and `Stats().LiveBytes` stays byte-exact on `Free`.
+
+## Extent Decay and RSS Reclamation
+
+When the last live slot in an extent is freed (`ext.live == 0`):
+
+- If the bin holds fewer than `maxEmptyExtBin` (default `1`) empty extents, the extent stays warm for zero-syscall reuse.
+- Otherwise, `releaseExtentLocked` invokes `madvise(MADV_DONTNEED)` followed by `munmap`, records `prevGen` so recycled extent indices never alias stale handles, and increments `ReclaimedExtents` and `ReclaimedBytes`.
+
+Calling `Purge()` reclaims all remaining warm empty extents across all shards and classes. In `-tags memguard` mode, `Purge()` unmaps quarantined `PROT_NONE` mappings while preserving lightweight stack tombstones for double-free diagnostics. `Close()` unmaps all extents and large mappings unconditionally.
+
+## Handle Encoding and Value-Type Lease
+
+`Handle` is a 64-bit unsigned integer (safe on 32-bit targets). Because `gen` is always non-zero, `Handle(0)` is unconditionally invalid.
+
+Normal sharded extent handle (`class` in `0..14`):
+
+```text
+bits  0..15 (16 bits): slot   (0..65,535)
+bits 16..29 (14 bits): extent (0..16,383)
+bits 30..34 ( 5 bits): shard  (0..31)
+bits 35..38 ( 4 bits): class  (0..14)
+bits 39..63 (25 bits): gen    (1..33,554,431; never 0)
+```
+
+Large direct-`mmap` / `memguard` handle (`class == 15`):
+
+```text
+bits  0..34 (35 bits): id     (monotonic allocation ID)
+bits 35..38 ( 4 bits): class  (15)
+bits 39..63 (25 bits): gen    (1..33,554,431; never 0)
+```
+
+`Free(h)` validates both `gens[slot] == gen` and `!isFree(slot)` under the bin lock, rejecting zero, stale, out-of-range, and already-freed handles with `ErrDoubleFree` (or panicking under `WithStrictMode(true)` / `-tags memguard`).
+
+`Lease` is a value struct `{alloc *Allocator, handle Handle, buf []byte}`. Returning it by value keeps warm `Acquire`/`Release` at `0 B/op, 0 allocs/op`. Calling `Release()` twice on the same `Lease` variable is idempotent; releasing a copied alias hits strict double-free detection.
+
+## SIMD Poisoning and Redzone Canary Kernels
+
+Both buffer poisoning (`PoisonPattern = 0xDB`) and 128-bit keyed canary fill/verification dispatch to architecture-specific kernels built on Go 1.27 `simd/archsimd` when compiled with `GOEXPERIMENT=simd`:
+
+- `simd_arm64.go` (`go1.27 && !go1.28 && goexperiment.simd && arm64`): NEON 128-bit (`Uint8x16`), 64 B unrolled store loops and branchless `Xor`/`Or` canary verification accumulator.
+- `simd_amd64.go` (`go1.27 && !go1.28 && goexperiment.simd && amd64`): AVX2 256-bit (`Uint8x32`), 128 B unrolled loops with `NotEqual(zero).ToBits()`, runtime-guarded by `archsimd.X86.AVX2()`.
+- `simd_generic.go`: pure-Go `uint64` word-at-a-time fallback producing bit-identical output across all platforms and build modes.
+
+When `WithRedzoneCanary(true)` is enabled (non-`memguard` mode), each allocation reserves `16` trailing bytes immediately after `size`, initialized with a deterministic handle-bound 128-bit pattern (`makeCanaryBlock(h)`), and verified on `Free()`.
+
+## Hardware Guard-Page Sanitizer (`-tags memguard`)
+
+On Unix builds with `-tags memguard` (`memguard_unix.go`), `Allocator` routes every allocation through `memguardState` using pure `unix.Mmap` and `unix.Mprotect`:
+
+```text
++-----------------------+-----------------------------------+------------------------+
+| Leading Guard Page    | Data Pages (RW while live)        | Trailing Guard Page    |
+| PROT_NONE (1 OS page) | [canary gap | user] or [user|gap] | PROT_NONE (1 OS page)  |
++-----------------------+-----------------------------------+------------------------+
+```
+
+- The entire mapping is created with `PROT_NONE` first; only `dataPages` is upgraded to `PROT_READ|PROT_WRITE`.
+- Default right-aligned placement puts the last byte of the user slice directly against the trailing `PROT_NONE` guard page (1-byte overrun triggers hardware `SIGSEGV`).
+- `WithUnderflowGuard(true)` switches to left-aligned placement, putting byte `0` directly against the leading `PROT_NONE` guard page (1-byte underrun triggers hardware `SIGSEGV`).
+- The alignment gap inside `dataPages` is filled with `makeCanaryBlock(h)` and verified on `Free()`.
+- On `Free()`:
+  1. Verifies the alignment-gap canary (panics with offset, expected/actual bytes, and allocation stack on mismatch).
+  2. Overwrites the user slice with `0xDB` (`fillByteImpl`).
+  3. Immediately calls `unix.Mprotect(dataPages, unix.PROT_NONE)`. Any dangling `[]byte` read or write faults with hardware `SIGSEGV`.
+  4. Records `freePCs` via `runtime.Callers` and appends the mapping to a bounded FIFO quarantine ring (default `1,024` entries / `64 MiB`).
+  5. Evicted mappings are unmapped; stack tombstones remain in a bounded ring (`4,096` entries) so subsequent double-frees still panic with both allocation and first-free stack traces.
+- `Close()` checks all remaining live entries, formats each leaked handle, size, and full creation stack trace, unmaps all mappings, and panics if any leak was found.
+
+## Auxiliary Components
+
+- `Slab`: fixed-slot allocator over a single anonymous `mmap` block with 8-byte aligned slots, 64-bit generation-tagged `SlabHandle`, optional mutex (`threadSafe`), and poison-on-free.
+- `TieredSlab`: sorted array of `Slab` tiers returning value-type `SlabLease`. Allocation falls through exact-fit tier -> larger tier -> anonymous `mmap` spill -> Go-heap fallback. `AcquireTier` strictly restricts allocation to a single tier.
+- `ByteVec`: pointer-free packed byte vector (`data []byte` + `offs []uint32`, `len(items)+1` boundaries). Backed by `*Allocator` via `Lease` when non-nil, or Go heap when nil.
