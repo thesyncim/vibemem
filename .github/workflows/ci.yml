@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: go vet
+        run: go vet ./...
+      - name: test -race
+        run: go test -race -count=1 -v ./...
+      - name: test -tags memguard
+        run: go test -tags memguard -count=1 -v ./...
+      - name: test -tags mempoison
+        run: go test -tags mempoison -count=1 -v ./...
+      - name: fuzz smoke
+        run: go test -fuzz=FuzzAllocator -fuzztime=5s ./...
+
+  cross-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Cross-compile matrix
+        run: |
+          for target in linux/amd64 linux/arm64 linux/386 darwin/arm64 windows/386 windows/amd64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            echo "Building $os/$arch..."
+            GOOS="$os" GOARCH="$arch" go build ./...
+          done
+          GOOS=windows GOARCH=amd64 go test -c -o /dev/null .
