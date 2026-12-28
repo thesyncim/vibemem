@@ -10,8 +10,5 @@ const PoisonEnabled = true
 const PoisonPattern byte = 0xDB
 
 func poisonFill(b []byte) {
-	b = b[:cap(b)]
-	for i := range b {
-		b[i] = PoisonPattern
-	}
+	fillByteImpl(b[:cap(b)], PoisonPattern)
 }

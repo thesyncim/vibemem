@@ -426,32 +426,12 @@ func (a *Allocator) pickShard() uint32 {
 	return idx
 }
 
-func canaryByte(h Handle, off int) byte {
-	x := uint64(h) ^ (uint64(off+1) * 0x9e3779b97f4a7c15)
-	x ^= x >> 33
-	x *= 0xff51afd7ed558ccd
-	x ^= x >> 33
-	b := byte(x)
-	if b == 0 {
-		return 0xA5
-	}
-	return b
-}
-
 func writeRedzoneCanary(buf []byte, h Handle, start, end int) {
-	for i := start; i < end; i++ {
-		buf[i] = canaryByte(h, i-start)
-	}
+	fillCanaryImpl(buf[start:end], makeCanaryBlock(h))
 }
 
 func checkRedzoneCanary(buf []byte, h Handle, start, end int) (badOff int, want, got byte, ok bool) {
-	for i := start; i < end; i++ {
-		w := canaryByte(h, i-start)
-		if buf[i] != w {
-			return i - start, w, buf[i], false
-		}
-	}
-	return 0, 0, 0, true
+	return verifyCanaryImpl(buf[start:end], makeCanaryBlock(h))
 }
 
 // Alloc allocates size bytes and returns its generation-tagged handle and bounded

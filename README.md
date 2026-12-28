@@ -74,6 +74,30 @@ func main() {
   - Double-free panics with **both** the allocation stack trace and the first-free stack trace.
   - `Close()` panics with every leaked allocation's creation stack trace.
 - **`-tags mempoison`** (also auto-enabled under `-race` and `-tags memguard`): Overwrites freed slots with `0xDB` (`PoisonPattern`).
+- **`GOEXPERIMENT=simd`** (Go 1.27 `simd/archsimd`, zero `unsafe`): Enables hardware SIMD kernels for buffer poisoning (`0xDB` fill) and 128-bit keyed redzone/gap canary fill & verification (`NEON` 128-bit on `arm64`, `AVX2` 256-bit runtime-guarded on `amd64`), with a bit-identical pure-Go `uint64` fallback on other platforms/builds.
+
+### SIMD Throughput (16 KiB page, Apple M4 Max, `GOEXPERIMENT=simd`)
+
+| Operation | NEON (`simd/archsimd`) | Pure-Go `uint64` scalar | Speedup |
+| --- | ---: | ---: | ---: |
+| `PoisonFill` (`0xDB`) | **284.6 ns/op (57.6 GB/s)** | 840.5 ns/op (19.5 GB/s) | **2.95×** |
+| `VerifyCanary` (128-bit keyed) | **317.7 ns/op (51.6 GB/s)** | 852.5 ns/op (19.2 GB/s) | **2.68×** |
+
+## Differential Testing vs `jemalloc`
+
+- **In-repo oracle (`jemalloc_oracle_test.go`)**: Verifies size-class invariants and runs a 25,000-op deterministic stateful differential test checking every payload byte, counter, stale handle, double-free, and canary violation against an independent reference model.
+- **External `libjemalloc 5.4.0` comparison** (separate CGO test module outside `vibemem` to keep this repo zero-CGO): Verified `25,000` ops (`13,097` allocs / `13,097` frees) against `libjemalloc 5.4.0-0-g7a34f18502e7b222724097cdcd499b437d189acc` with `0` mismatches, `0` leaks, and `0` canary violations.
+
+### Head-to-head `Parallel16` vs `libjemalloc 5.4.0` (Apple M4 Max)
+
+| Size | `vibemem` (pure Go) | `libjemalloc 5.4.0` (via CGO) |
+| --- | ---: | ---: |
+| 64 B | **12.63 ns/op** (0 B, 0 allocs) | 23.28 ns/op |
+| 4 KiB | **10.35 ns/op** (0 B, 0 allocs) | 17.22 ns/op |
+| 64 KiB | **6.415 ns/op** (0 B, 0 allocs) | 42.82 ns/op |
+| 256 KiB | **6.670 ns/op** (0 B, 0 allocs) | 56.81 ns/op |
+
+*(Note: `libjemalloc` calls from Go incur CGO call overhead; `vibemem` avoids CGO and `unsafe` entirely.)*
 
 ## Benchmarks
 

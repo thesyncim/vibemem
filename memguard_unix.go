@@ -97,19 +97,11 @@ func newMemguardState(cfg allocatorConfig) *memguardState {
 }
 
 func fillGapCanary(dataPages []byte, h Handle, start, end int) {
-	for i := start; i < end; i++ {
-		dataPages[i] = canaryByte(h, i-start)
-	}
+	fillCanaryImpl(dataPages[start:end], makeCanaryBlock(h))
 }
 
 func verifyGapCanary(dataPages []byte, h Handle, start, end int) (badOff int, want, got byte, ok bool) {
-	for i := start; i < end; i++ {
-		w := canaryByte(h, i-start)
-		if dataPages[i] != w {
-			return i - start, w, dataPages[i], false
-		}
-	}
-	return 0, 0, 0, true
+	return verifyCanaryImpl(dataPages[start:end], makeCanaryBlock(h))
 }
 
 func (g *memguardState) alloc(size, skip int) (Handle, []byte, error) {
@@ -247,11 +239,8 @@ func (g *memguardState) free(h Handle, skip int) error {
 			h, e.reqSize, gapName, badOff, want, got, allocStack))
 	}
 
-	// Poison user payload before revoking page permissions.
-	user := e.dataPages[e.dataStart:e.dataEnd]
-	for i := range user {
-		user[i] = PoisonPattern
-	}
+	// Poison user payload before revoking page permissions (SIMD-accelerated under GOEXPERIMENT=simd).
+	fillByteImpl(e.dataPages[e.dataStart:e.dataEnd], PoisonPattern)
 
 	// Immediately revoke all access so any dangling []byte read or write SIGSEGVs.
 	if err := unix.Mprotect(e.dataPages, unix.PROT_NONE); err != nil {
