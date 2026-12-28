@@ -1,0 +1,84 @@
+# Testing and Verification
+
+## Standard Commands
+
+```bash
+go vet ./...
+go test -v -count=1 ./...
+go test -race -count=1 ./...
+go test -tags memguard -v -count=1 ./...
+go test -tags mempoison -count=1 ./...
+GOEXPERIMENT=simd go test -race -count=1 ./...
+GOEXPERIMENT=simd go test -tags memguard -count=1 ./...
+go test -fuzz=FuzzAllocator -fuzztime=5s .
+```
+
+## Cross-Platform Build Matrix
+
+```bash
+for target in linux/amd64 linux/arm64 linux/386 darwin/arm64 windows/386 windows/amd64; do
+  os="${target%/*}"
+  arch="${target#*/}"
+  GOOS="$os" GOARCH="$arch" go build ./...
+done
+GOOS=linux GOARCH=amd64 GOEXPERIMENT=simd go build ./...
+GOOS=darwin GOARCH=arm64 GOEXPERIMENT=simd go build ./...
+GOOS=windows GOARCH=amd64 go test -c -o /dev/null .
+```
+
+## Test Coverage
+
+### Allocator Lifecycle, Concurrency, and GC Impact (`allocator_test.go`)
+
+- `TestSizeClasses` — boundary validation across `1..4 MiB`.
+- `TestAllocatorAllClassesAndLarge` — round-trip integrity across all 15 size classes plus direct-`mmap` large allocations (> 1 MiB).
+- `TestAllocatorInvalidArgsAndZeroLease` — invalid sizes, zero handles, and empty `Lease` idempotency.
+- `TestAllocatorDoubleFreeAndStaleHandle` — zero/stale/duplicate frees, slot-reuse generation bumps, `Lease` alias double-free, large `mmap` double-free, and poison verification (`PoisonEnabled`).
+- `TestAllocatorConcurrentDoubleFreeRace` — 8-goroutine synchronized double-free race (asserts exactly `1` success and `7` `ErrDoubleFree` per round).
+- `TestAllocatorRedzoneCanaryDetection` — trailing overwrite detection in sharded and large allocations (both error return and strict-mode panic).
+- `TestAllocatorLeakDetectionOnClose` — asserts `ErrLeakDetected` while verifying all OS mappings are still reclaimed.
+- `TestAllocatorPurgeAndExtentGrowthDecay` — fills 3 extents on one shard, verifies immediate excess decay to 1 warm extent, `Purge()` reclamation to 0 mapped bytes, and stale handle rejection after extent recycling.
+- `TestAllocatorConcurrentStormRace` — 16-goroutine alloc/write/verify/free/purge storm across all size classes and large direct-`mmap`.
+- `TestAllocatorZeroAllocsWarmPath` — `testing.AllocsPerRun == 0` on warm `Alloc`/`Free`, `AcquireWithShard`/`Release`, and canary mode.
+- `TestAllocatorZeroGCHeapImpact` — allocates and faults in 128 MiB (512 × 256 KiB) off-heap and verifies `NumGC` delta is `0` and Go `HeapAlloc` delta stays negligible (~52 KiB metadata).
+- `FuzzAllocator` — stateful fuzzing across small/medium/large allocations, payload verification, `Purge`, and leak checks.
+
+### Hardware MMU Sanitizer Subprocess Proofs (`memguard_test.go`)
+
+Under `go test -tags memguard -v -count=1 ./...`, each failure mode spawns an isolated helper subprocess and asserts the expected crash or panic output:
+
+| Test | Mode | Verified Outcome |
+| --- | --- | --- |
+| `TestMemguardReadAfterFreeSIGSEGV` | `uaf_read` | Hardware `SIGSEGV` (`exit status 2`) on dangling `[]byte` read. |
+| `TestMemguardWriteAfterFreeSIGSEGV` | `uaf_write` | Hardware `SIGSEGV` (`exit status 2`) on dangling `[]byte` write. |
+| `TestMemguardOOBRightGuardSIGSEGV` | `oob_right_guard` | Hardware `SIGSEGV` reading 1 byte past right-aligned buffer into trailing `PROT_NONE` page. |
+| `TestMemguardOOBLeftGuardSIGSEGV` | `oob_left_guard` | Hardware `SIGSEGV` reading 1 byte before left-aligned buffer into leading `PROT_NONE` page. |
+| `TestMemguardDoubleFreeStacks` | `double_free` | Panic includes both allocation stack trace (`memguardHelperAllocSite`) and first-free stack trace (`memguardHelperFirstFreeSite`). |
+| `TestMemguardLeakOnCloseStacks` | `leak_on_close` | Panic reports leaked allocation count, size, and creation stack trace. |
+| `TestMemguardSubpageGapCanaryPanic` | `canary_gap` | Panic reports `leading-gap` canary corruption and allocation stack trace. |
+| `TestMemguardQuarantineAndConcurrentStorm` | in-process | 8-goroutine storm verifying quarantine cap enforcement and `Purge()` reclamation. |
+
+### SIMD Equivalence (`simd_test.go`)
+
+- `TestSIMDByteFillEquivalence` — compares `fillByteImpl` against `fillByteScalar` for lengths `0..16,256`.
+- `TestSIMDCanaryFillAndVerifyEquivalence` — compares `fillCanaryImpl` and `verifyCanaryImpl` against scalar equivalents, flipping byte offsets across clean and tail-misaligned lengths.
+
+### `jemalloc` Differential Testing (`jemalloc_oracle_test.go`)
+
+- `TestJemallocSizeClassInvariants` — checks power-of-two progression, 256 KiB extent alignment, minimum slot count, and `< 2×` internal waste for sizes `>= 64 B`.
+- `TestJemallocDifferentialOracle` — 25,000 deterministic randomized operations (`AllocWithShard`, `Bytes`, `Free`, stale probes, double-free probes, `Purge`) comparing payload bytes and every `Stats()` counter against an independent reference model.
+- External `libjemalloc 5.4.0` comparison: verified outside this repository via a separate CGO test module linking `/opt/homebrew/opt/jemalloc` (keeping `vibemem` zero-CGO), running 25,000 paired operations (`13,097` allocs / `13,097` frees) with `0` mismatches, `0` leaks, and `0` canary violations.
+
+### Auxiliary Allocators (`slab_test.go`) & Doc Examples (`example_test.go`)
+
+- `TestSlabLifecycleAndPoison`, `TestSlabConcurrentRace`
+- `TestTieredSlabSpillAndZeroAllocs`
+- `TestByteVecOffHeapAndReset`
+- `ExampleAllocator_lease`, `ExampleAllocator_stats`, `ExampleSlab`, `ExampleTieredSlab`, `ExampleByteVec`
+
+## Benchmark Reproduction
+
+```bash
+go test -run=^$ -bench=BenchmarkAllocator -benchmem -count=3 .
+GOEXPERIMENT=simd go test -run=^$ -bench='Benchmark(PoisonFill|VerifyCanary)' -benchmem -count=3 .
+```
