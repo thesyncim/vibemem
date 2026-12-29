@@ -1,0 +1,89 @@
+name: Worker benchmarks
+
+on:
+  pull_request:
+    paths:
+      - 'worker*.go'
+      - '.github/workflows/worker-bench.yml'
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Git revision for the comparison
+        default: v0.3.4
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build both revisions before sampling
+        env:
+          BASELINE: ${{ github.event.pull_request.base.sha || inputs.baseline }}
+        run: |
+          base=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
+          git worktree add --detach "$RUNNER_TEMP/base" "$base"
+          go version
+          git log -1 --oneline
+          go test -c -o "$RUNNER_TEMP/head.test" .
+          cd "$RUNNER_TEMP/base"
+          go test -c -o "$RUNNER_TEMP/base.test" .
+      - name: Compare on the same VM
+        working-directory: ${{ runner.temp }}
+        run: |
+          lscpu | grep -E 'CPU\(s\)|Core\(s\)|Thread\(s\)|Model name'
+          cat /sys/fs/cgroup/cpu.max || true
+          python3 -u - <<'PY'
+          import collections, os, statistics, subprocess, time
+
+          def ticks():
+              with open('/proc/stat') as f:
+                  return list(map(int, f.readline().split()[1:9]))
+
+          def idle():
+              for _ in range(20):
+                  a = ticks()
+                  time.sleep(1)
+                  b = ticks()
+                  fraction = (b[3] - a[3]) / max(1, sum(b) - sum(a))
+                  if fraction >= .95:
+                      return fraction
+              raise SystemExit("VM did not become idle")
+
+          print('CPUs in affinity mask:', len(os.sched_getaffinity(0)))
+          cases = '^Benchmark(SessionChurn|WorkerSessionChurn|WorkerReturn|WorkerLocal|WorkerHandoff|WorkerCompletion)$'
+          results = collections.defaultdict(list)
+          for pair in range(8):
+              for rev in (('base','head') if pair%2 == 0 else ('head','base')):
+                  print(f'pair={pair+1} {rev} idle={idle():.1%}')
+                  out = subprocess.check_output(['./'+rev+'.test','-test.run=^$',
+                        '-test.cpu=4,16','-test.benchtime=300ms','-test.benchmem',
+                        '-test.bench='+cases], text=True)
+                  print(out)
+                  for row in out.splitlines():
+                      if not row.startswith('Benchmark'):
+                          continue
+                      fields = row.split()
+                      unit = 'ns/buffer' if 'ns/buffer' in fields else 'ns/op'
+                      results[fields[0], unit, rev].append(float(fields[fields.index(unit)-1]))
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              print('### Median timings\n\n|Benchmark|Unit|Base|Head|\n|---|---|---:|---:|',file=summary)
+              for case, unit in sorted({k[:2] for k in results}):
+                  values = []
+                  for rev in ('base','head'):
+                      rows = results.get((case,unit,rev))
+                      values.append(f'{statistics.median(rows):.3f}' if rows else '—')
+                  line = '|'.join(['',case,unit,*values,''])
+                  print(line)
+                  print(line,file=summary)
+          PY

@@ -20,7 +20,7 @@ func (w *Worker) Trim() (int, error) {
 			continue
 		}
 		for block := uint32(0); block*b.blockSlots < b.limit; block++ {
-			data := w.blocks[b.blockBase+block]
+			data := w.blocks[b.blockBase+block].data
 			if data == nil {
 				continue
 			}
@@ -57,7 +57,7 @@ func (w *Worker) Trim() (int, error) {
 				if err := mmapRelease(data); err != nil {
 					return total, err
 				}
-				w.blocks[b.blockBase+block] = nil
+				w.blocks[b.blockBase+block] = workerBlock{}
 				total += cap(data)
 				continue
 			}
