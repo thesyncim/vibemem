@@ -11,7 +11,7 @@ on:
     inputs:
       baseline:
         description: Git revision for the comparison
-        default: v0.3.4
+        default: v0.3.5
         required: true
 
 permissions:
@@ -43,7 +43,7 @@ jobs:
           git log -1 --oneline
           go test -c -o "$RUNNER_TEMP/head.test" .
           # Use the same public-API microbenchmark on both revisions.
-          cp worker_return_burst_test.go "$RUNNER_TEMP/base/"
+          cp worker_size_test.go "$RUNNER_TEMP/base/"
           cd "$RUNNER_TEMP/base"
           go test -c -o "$RUNNER_TEMP/base.test" .
       - name: Compare on the same VM
@@ -71,7 +71,7 @@ jobs:
           print('CPUs in affinity mask:', len(os.sched_getaffinity(0)))
           if len(os.sched_getaffinity(0)) < 4:
               raise SystemExit('Need at least four vCPUs')
-          cases = '^Benchmark(SessionChurn|WorkerSessionChurn|BatchSessionChurn|FixedSessionChurn|SplitSessionChurn|WorkerReturn|WorkerReturnBurst|WorkerLocal|LocalWorker|WorkerHandoff|WorkerCompletion)$'
+          cases = '^Benchmark(SessionChurn|WorkerSessionChurn|WorkerReturn|WorkerReturnBurst|WorkerLocal|WorkerHandoff)$'
           results = collections.defaultdict(list)
           for pair in range(8):
               for rev in (('base','head') if pair%2 == 0 else ('head','base')):
@@ -89,7 +89,7 @@ jobs:
           for rev in ('base','head'):
               print(f'footprint {rev} idle={idle():.1%}')
               subprocess.run(['./'+rev+'.test','-test.run=^$','-test.cpu=16',
-                              '-test.benchtime=1x','-test.bench=^BenchmarkWorkerFootprint$'], check=True)
+                              '-test.benchtime=1x','-test.bench=^BenchmarkWorker(Footprint|ControlBytes)$'], check=True)
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               print('### Median timings\n\n|Benchmark|Unit|Base|Head|\n|---|---|---:|---:|',file=summary)
               for case, unit in sorted({k[:2] for k in results}):

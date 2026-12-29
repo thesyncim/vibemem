@@ -54,10 +54,27 @@ func (q *ReturnQueue) SubmitOne(h WorkerHandle) error {
 	}
 	// Keep the generation in place. Move the class and slot into bits 8..31.
 	msg := uint64(h)&0xffffffff00000000 | uint64(uint32(h)<<8) | inlineBit
-	if q.state.Load() == 0 && q.state.CompareAndSwap(0, msg) {
-		return nil
+	for {
+		state := q.state.Load()
+		if state == queueClosed {
+			return ErrClosed
+		}
+		if state&inlineBit == 0 {
+			if q.state.CompareAndSwap(state, state|msg) {
+				return nil
+			}
+			continue
+		}
+		available := ^state & reservedMask
+		if available == 0 {
+			return ErrReturnsFull
+		}
+		i := bits.TrailingZeros64(available)
+		if q.state.CompareAndSwap(state, state|1<<i) {
+			q.ready[i].Store(uint64(h))
+			return nil
+		}
 	}
-	return q.publish([]WorkerHandle{h}, msg)
 }
 
 // Submit transfers an entire batch or none. On success callers must stop
@@ -83,20 +100,10 @@ func (q *ReturnQueue) Submit(handles []WorkerHandle) error {
 			return ErrStaleHandle
 		}
 	}
-	return q.publish(handles, 0)
-}
-
-func (q *ReturnQueue) publish(handles []WorkerHandle, msg uint64) error {
 	for {
 		state := q.state.Load()
 		if state == queueClosed {
 			return ErrClosed
-		}
-		if msg != 0 && state&inlineBit == 0 {
-			if q.state.CompareAndSwap(state, state|msg) {
-				return nil
-			}
-			continue
 		}
 		available := ^state & reservedMask
 		if available == 0 {
@@ -104,13 +111,8 @@ func (q *ReturnQueue) publish(handles []WorkerHandle, msg uint64) error {
 		}
 		i := bits.TrailingZeros64(available)
 		if q.state.CompareAndSwap(state, state|1<<i) {
-			// Single returns never touch batch storage, even under contention.
-			if msg != 0 {
-				q.ready[i].Store(uint64(handles[0]))
-			} else {
-				n := copy(q.slots[i][:], handles)
-				q.ready[i].Store(uint64(n))
-			}
+			n := copy(q.slots[i][:], handles)
+			q.ready[i].Store(uint64(n))
 			return nil
 		}
 	}
@@ -120,7 +122,7 @@ func (q *ReturnQueue) publish(handles []WorkerHandle, msg uint64) error {
 // returning the successful count and the first error, including duplicate or
 // stale handles. The owner chooses when to pay for this work.
 func (w *Worker) Drain() (int, error) {
-	if w == nil || w.closed || w.meta == nil {
+	if w == nil || w.shift == 0 {
 		return 0, ErrClosed
 	}
 	q := w.queue
@@ -137,6 +139,15 @@ func (w *Worker) Drain() (int, error) {
 	var first error
 	if state>>32 != 0 {
 		h := WorkerHandle(state&0xffffffff00000000 | uint64(w.id)<<24 | uint64(uint32(state)>>8))
+		// The snapshot contains the entire handle. Release its lane before
+		// touching local metadata so the next producer can publish inline.
+		if pending == inlineBit {
+			q.state.And(reservedMask ^ inlineBit)
+			if err := w.Free(h); err != nil {
+				return 0, err
+			}
+			return 1, nil
+		}
 		if first = w.Free(h); first == nil {
 			n++
 		}
