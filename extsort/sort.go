@@ -13,7 +13,7 @@ type Page interface {
 }
 
 // Sink allocates and stages fixed-size run pages for sorting and merging.
-// Implementations that also satisfy EnsureContiguousBytes(uint64) error are
+// Implementations that also satisfy EnsureContiguousBuildBytes(uint64) error are
 // notified before pair merges so they can reserve contiguous staging space.
 type Sink interface {
 	StoreIdentity() [16]byte
@@ -243,16 +243,18 @@ func (b *RunBuilder) flush() error {
 		ordinal++
 		first = last
 	}
-	b.records = b.records[:0]
-	b.keyArena = b.keyArena[:0]
 	if b.runSink != nil {
 		streamed.Runs = 1
 		if err := b.runSink(streamed); err != nil {
+			// Keep the coalesced window for retry after a rejected run.
+			b.records = coalesced
 			return err
 		}
 	} else {
 		b.region.Runs++
 		b.nextRunID++
 	}
+	b.records = b.records[:0]
+	b.keyArena = b.keyArena[:0]
 	return nil
 }

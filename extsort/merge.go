@@ -33,14 +33,19 @@ func MergeRuns(
 		return Region{}, err
 	}
 	if sink == nil || read == nil || input.Pages == 0 || input.Runs == 0 ||
-		!codec.ValidPageSize(pageBytes) || input.First.Kind != codec.PageKind ||
+		pageBytes == 0 || !codec.ValidPageSize(pageBytes) || input.First.Kind != codec.PageKind ||
 		input.First.Length != pageBytes || fanIn < 2 || fanIn > MaxFanIn {
 		return Region{}, fmt.Errorf("%w: merge runs", ErrInvalidWrite)
 	}
 	if input.Runs == 1 {
 		return input, nil
 	}
-	scratch := make([]byte, int(pageBytes)*(fanIn+1))
+	if uint64(pageBytes) > uint64(math.MaxInt)/uint64(fanIn) || sink.MaxBuildPageBytes() < int(pageBytes) {
+		return Region{}, ErrInvalidWrite
+	}
+	// Header discovery completes before any cursor begins reading.
+	scratch := make([]byte, int(pageBytes)*fanIn)
+	pendingKey := make([]byte, min(codec.MaxKeyBytes, int(pageBytes)))
 	spans := make([]runSpan, 0, fanIn)
 	cursors := make([]runCursor, fanIn)
 	records := make([]Record, 0, int(pageBytes)/runRecordBytes)
@@ -54,7 +59,7 @@ func MergeRuns(
 		for at < current.Pages {
 			spans = spans[:0]
 			for len(spans) < fanIn && at < current.Pages {
-				span, after, err := scanRunSpan(codec, read, current, at, scratch[:pageBytes], storeID, generation)
+				span, after, err := scanRunSpan(codec, read, current, at, scratch[:pageBytes:pageBytes], storeID, generation)
 				if err != nil {
 					return Region{}, err
 				}
@@ -66,15 +71,16 @@ func MergeRuns(
 				sink:       sink,
 				pageBytes:  pageBytes,
 				runID:      outRunID,
-				region:     &next,
+				region:     next,
 				records:    records[:0],
 				keyArena:   keyArena[:0],
 				usedBytes:  runHeaderBytes,
-				pendingKey: make([]byte, codec.MaxKeyBytes),
+				pendingKey: pendingKey,
 			}
-			if err := mergeRunSpans(codec, read, spans, cursors[:len(spans)], scratch[pageBytes:], pageBytes, &writer); err != nil {
+			if err := mergeRunSpans(codec, read, spans, cursors[:len(spans)], scratch, pageBytes, &writer); err != nil {
 				return Region{}, err
 			}
+			next = writer.region
 			records, keyArena = writer.records, writer.keyArena
 			outRunID++
 		}
@@ -102,7 +108,7 @@ func mergeRunSpans(
 			codec: codec,
 			read:  read,
 			span:  span,
-			page:  buffers[start : start+int(pageBytes)],
+			page:  buffers[start : start+int(pageBytes) : start+int(pageBytes)],
 		}
 		if err := cursors[i].start(storeID, generation); err != nil {
 			return err
@@ -247,7 +253,7 @@ type orderedRunWriter struct {
 	sink       Sink
 	pageBytes  uint32
 	runID      uint64
-	region     *Region
+	region     Region
 	records    []Record
 	keyArena   []byte
 	usedBytes  int

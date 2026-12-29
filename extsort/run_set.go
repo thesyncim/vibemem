@@ -12,6 +12,7 @@ type RunSet struct {
 	read      RunReader
 	pageBytes uint32
 	levels    [64]Region
+	work      pairWorkspace
 }
 
 // NewRunSet constructs a RunSet over codec, sink, and read.
@@ -33,7 +34,8 @@ func NewRunSet(codec PageCodec, sink Sink, read RunReader, pageBytes uint32) (*R
 }
 
 // Add inserts one completed single-run Region into the ladder, merging equal-level
-// runs immediately until an empty slot is reached.
+// runs immediately until an empty slot is reached. On error the ladder
+// is unchanged. Pages already staged in the sink are not rolled back.
 func (s *RunSet) Add(run Region) error {
 	if s == nil || run.Runs != 1 || run.Pages == 0 ||
 		run.First.Kind != s.codec.PageKind || run.First.Length != s.pageBytes {
@@ -41,21 +43,33 @@ func (s *RunSet) Add(run Region) error {
 	}
 	for level := range s.levels {
 		if s.levels[level].Pages == 0 {
+			clear(s.levels[:level])
 			s.levels[level] = run
 			return nil
 		}
-		merged, err := MergePair(s.codec, s.sink, s.read, s.levels[level], run, s.pageBytes)
+		merged, err := s.work.merge(s.codec, s.sink, s.read, s.levels[level], run, s.pageBytes)
 		if err != nil {
 			return err
 		}
-		s.levels[level] = Region{}
 		run = merged
 	}
 	return fmt.Errorf("%w: run set levels exhausted", ErrInvalidWrite)
 }
 
-// Finish merges all occupied ladder levels into a single sorted, coalesced Region.
+// Finish merges occupied levels and releases scratch on success.
+// On failure the ladder remains intact, including the lowest occupied level.
 func (s *RunSet) Finish() (Region, error) {
+	result, err := s.FinishReuse()
+	if err == nil {
+		s.work = pairWorkspace{}
+	}
+	return result, err
+}
+
+// FinishReuse is like Finish but retains one pair-merge workspace for the
+// next batch. Use with a single-owner streaming builder and a reusable sink.
+// Finish on an empty ladder releases the retained workspace.
+func (s *RunSet) FinishReuse() (Region, error) {
 	if s == nil {
 		return Region{}, ErrInvalidWrite
 	}
@@ -66,19 +80,16 @@ func (s *RunSet) Finish() (Region, error) {
 		}
 		if result.Pages == 0 {
 			result = s.levels[level]
-			s.levels[level] = Region{}
 			continue
 		}
-		merged, err := MergePair(s.codec, s.sink, s.read, s.levels[level], result, s.pageBytes)
+		merged, err := s.work.merge(s.codec, s.sink, s.read, s.levels[level], result, s.pageBytes)
 		if err != nil {
 			return Region{}, err
 		}
-		s.levels[level] = Region{}
 		result = merged
 	}
-	if result.Pages == 0 {
-		return Region{}, nil
-	}
+	clear(s.levels[:])
+
 	return result, nil
 }
 
@@ -92,11 +103,25 @@ func MergePair(
 	left, right Region,
 	pageBytes uint32,
 ) (Region, error) {
+	var work pairWorkspace
+	return work.merge(codec, sink, read, left, right, pageBytes)
+}
+
+// Lazily allocated on the first carry and shared across levels. Each merge
+// constructs a fresh writer so a failed attempt cannot leak pending records.
+type pairWorkspace struct {
+	scratch, keys, pending []byte
+	records                []Record
+}
+
+func (w *pairWorkspace) merge(codec PageCodec, sink Sink, read RunReader, left, right Region, pageBytes uint32) (Region, error) {
 	codec, err := codec.normalized()
 	if err != nil {
 		return Region{}, err
 	}
-	if sink == nil || read == nil || left.Runs != 1 || right.Runs != 1 ||
+	if sink == nil || read == nil || pageBytes == 0 || !codec.ValidPageSize(pageBytes) ||
+		uint64(pageBytes) > uint64(^uint(0)>>1)/2 || sink.MaxBuildPageBytes() < int(pageBytes) ||
+		left.First.Kind != codec.PageKind || right.First.Kind != codec.PageKind || left.Runs != 1 || right.Runs != 1 ||
 		left.Pages == 0 || right.Pages == 0 || left.First.Length != pageBytes ||
 		right.First.Length != pageBytes {
 		return Region{}, fmt.Errorf("%w: run pair", ErrInvalidWrite)
@@ -110,12 +135,18 @@ func MergePair(
 			return Region{}, err
 		}
 	}
-	scratch := make([]byte, int(pageBytes)*3)
+	if w.scratch == nil {
+		w.scratch = make([]byte, int(pageBytes)*2)
+		w.keys = make([]byte, 0, int(pageBytes))
+		w.pending = make([]byte, min(codec.MaxKeyBytes, int(pageBytes)))
+		w.records = make([]Record, 0, int(pageBytes)/runRecordBytes)
+	}
+	scratch := w.scratch
 	storeID, generation := sink.StoreIdentity(), sink.BuildGeneration()
 	inputs := [2]Region{left, right}
 	var spans [2]runSpan
 	for i, region := range inputs {
-		span, next, err := scanRunSpan(codec, read, region, 0, scratch[:pageBytes], storeID, generation)
+		span, next, err := scanRunSpan(codec, read, region, 0, scratch[:pageBytes:pageBytes], storeID, generation)
 		if err != nil {
 			return Region{}, err
 		}
@@ -125,20 +156,20 @@ func MergePair(
 		spans[i] = span
 	}
 	var cursors [2]runCursor
-	var output Region
+
 	writer := orderedRunWriter{
-		codec:      codec,
-		sink:       sink,
-		pageBytes:  pageBytes,
-		runID:      1,
-		region:     &output,
-		records:    make([]Record, 0, int(pageBytes)/runRecordBytes),
-		keyArena:   make([]byte, 0, int(pageBytes)),
+		codec:     codec,
+		sink:      sink,
+		pageBytes: pageBytes,
+		runID:     1,
+
+		records:    w.records,
+		keyArena:   w.keys,
 		usedBytes:  runHeaderBytes,
-		pendingKey: make([]byte, codec.MaxKeyBytes),
+		pendingKey: w.pending,
 	}
-	if err := mergeRunSpans(codec, read, spans[:], cursors[:], scratch[pageBytes:], pageBytes, &writer); err != nil {
+	if err := mergeRunSpans(codec, read, spans[:], cursors[:], scratch, pageBytes, &writer); err != nil {
 		return Region{}, err
 	}
-	return output, nil
+	return writer.region, nil
 }
