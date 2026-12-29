@@ -278,7 +278,7 @@ func TestWorkerBlockArithmetic(t *testing.T) {
 					if block != i/b.blockSlots || b.blockBase+block != next || next >= workerBlocks {
 						t.Fatal(i, block, b)
 					}
-					if b.start(i, block) != b.skew(block)+int(i-first)*b.stride {
+					if int(i)*b.stride+b.blockBias(block) != b.skew(block)+int(i-first)*b.stride {
 						t.Fatal("offset", i, b)
 					}
 				}
@@ -357,8 +357,7 @@ func TestReturnQueueInlineAndPending(t *testing.T) {
 	if n, err := w.Drain(); err != nil || n != 3 || q.state.Load() != 1 {
 		t.Fatal(n, err, q.state.Load())
 	}
-	q.slots[0].handles[0] = hs[0]
-	q.slots[0].count.Store(1)
+	q.ready[0].Store(uint64(hs[0]))
 	if n, err := w.Drain(); err != nil || n != 1 {
 		t.Fatal(n, err)
 	}
@@ -398,5 +397,47 @@ func TestWorkerReuseWithoutHeap(t *testing.T) {
 		}
 	}); n != 0 {
 		t.Fatal(n)
+	}
+}
+
+// Fill every reservation with single returns, then reuse the same lanes for
+// batches, including the lane normally occupied by a packed handle. A batch
+// length must never look like a handle or survive another generation.
+func TestReturnQueueLaneReuse(t *testing.T) {
+	var q ReturnQueue
+	var w Worker
+	c := workerConfig(64, returnLanes*ReturnBatchSize)
+	c.Returns = &q
+	c.ID = 255
+	if err := w.Init(c); err != nil {
+		t.Fatal(err)
+	}
+	for round := range 12 {
+		total := 0
+		for i := range returnLanes {
+			var hs [ReturnBatchSize]WorkerHandle
+			n := [...]int{1, ReturnBatchSize, 1 + i%2}[round%3]
+			for j := range n {
+				h, _, err := w.Alloc(64)
+				if err != nil {
+					t.Fatal(err)
+				}
+				hs[j] = h
+			}
+			if err := q.Submit(hs[:n]); err != nil {
+				t.Fatal(err)
+			}
+			clear(hs[:])
+			total += n
+		}
+		if n, err := w.Drain(); err != nil || n != total {
+			t.Fatal(round, n, err)
+		}
+		if n, err := w.Drain(); err != nil || n != 0 {
+			t.Fatal(round, n, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

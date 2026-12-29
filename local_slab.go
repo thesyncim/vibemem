@@ -61,25 +61,29 @@ func (s *LocalSlab) Alloc() (SlabHandle, []byte, bool) {
 		s.high++
 	} else {
 		m := s.meta(i)
-		gen = binary.LittleEndian.Uint32(m)
-		s.head = binary.LittleEndian.Uint32(m[4:])
+		word := binary.LittleEndian.Uint64(m)
+		gen, s.head = uint32(word>>32), uint32(word)
 	}
-	binary.LittleEndian.PutUint64(s.meta(i), uint64(i)<<32|uint64(gen))
+	h := makeSlabHandle(i, gen)
+	binary.LittleEndian.PutUint64(s.meta(i), uint64(h))
 	s.live++
-	return makeSlabHandle(i, gen), s.view(i), true
+	return h, s.view(i), true
 }
 
-func (s *LocalSlab) valid(i, g uint32) bool {
-	return g != 0 && i < s.high && binary.LittleEndian.Uint64(s.meta(i)) == uint64(i)<<32|uint64(g)
+// A live word is exactly the public handle. A free word has the same
+// generation field but links to a different index (or endSlot). No free
+// list can link to itself. Untouched slots are excluded by high.
+func (s *LocalSlab) valid(h SlabHandle) bool {
+	i := uint32(h)
+	return i < s.high && binary.LittleEndian.Uint64(s.meta(i)) == uint64(h)
 }
 
 // Bytes resolves a currently occupied slot.
 func (s *LocalSlab) Bytes(h SlabHandle) ([]byte, bool) {
-	i, g := splitSlabHandle(h)
-	if s == nil || s.data == nil || !s.valid(i, g) {
+	if s == nil || !s.valid(h) {
 		return nil, false
 	}
-	return s.view(i), true
+	return s.view(uint32(h)), true
 }
 
 // Free invalidates h and returns its slot to the local free list.
@@ -88,7 +92,7 @@ func (s *LocalSlab) Free(h SlabHandle) error {
 		return ErrClosed
 	}
 	i, g := splitSlabHandle(h)
-	if !s.valid(i, g) {
+	if !s.valid(h) {
 		s.doubleFrees++
 		return ErrDoubleFree
 	}
@@ -97,7 +101,7 @@ func (s *LocalSlab) Free(h SlabHandle) error {
 	if g == 0 {
 		g = 1
 	}
-	binary.LittleEndian.PutUint64(s.meta(i), uint64(s.head)<<32|uint64(g))
+	binary.LittleEndian.PutUint64(s.meta(i), uint64(g)<<32|uint64(s.head))
 	s.head = i
 	s.live--
 	return nil
@@ -128,6 +132,28 @@ func (s *LocalSlab) Close() error {
 		return err
 	}
 	s.data = nil
-	s.live = 0
+	s.high, s.live = 0, 0
 	return nil
+}
+
+// Reissue starts a fresh lifetime at the same address once the owner has
+// recovered exclusive access. It invalidates h and all previous views.
+// Like Free followed by Alloc, it does not promise zero-filled storage.
+func (s *LocalSlab) Reissue(h SlabHandle) (SlabHandle, []byte, bool) {
+	i := uint32(h)
+	if s == nil || i >= s.high {
+		return 0, nil, false
+	}
+	m := s.meta(i)
+	if binary.LittleEndian.Uint64(m) != uint64(h) {
+		return 0, nil, false
+	}
+	p := s.view(i)
+	poisonFill(p)
+	h += 1 << 32
+	if h>>32 == 0 {
+		h += 1 << 32
+	}
+	binary.LittleEndian.PutUint64(m, uint64(h))
+	return h, p, true
 }

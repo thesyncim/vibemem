@@ -19,18 +19,15 @@ const (
 // ReturnQueue is a bounded multi-producer, single-consumer inbox. Supply a
 // zero value at Worker initialization. Never copy or rebind it. One atomic
 // word holds eight reservations and a complete single return, omitting the
-// redundant owner byte. Larger batches publish through their own count.
+// redundant owner byte. For each other lane a single atomic word publishes
+// either a complete handle (nonzero generation) or a batch length (1..32).
 type ReturnQueue struct {
 	state atomic.Uint64
 	owner atomic.Uint32 // ID + 1, zero until bound
-	_     [116]byte
-	slots [returnLanes]returnBatch
-}
-
-type returnBatch struct {
-	handles [ReturnBatchSize]WorkerHandle
-	count   atomic.Uint32
-	_       [124]byte
+	_     uint32
+	ready [returnLanes]atomic.Uint64
+	_     [48]byte
+	slots [returnLanes][ReturnBatchSize]WorkerHandle
 }
 
 func (q *ReturnQueue) bind(id uint8) bool { return q.owner.CompareAndSwap(0, uint32(id)+1) }
@@ -57,7 +54,7 @@ func (q *ReturnQueue) SubmitOne(h WorkerHandle) error {
 	}
 	// Keep the generation in place. Move the class and slot into bits 8..31.
 	msg := uint64(h)&0xffffffff00000000 | uint64(uint32(h)<<8) | inlineBit
-	if q.state.CompareAndSwap(0, msg) {
+	if q.state.Load() == 0 && q.state.CompareAndSwap(0, msg) {
 		return nil
 	}
 	return q.publish([]WorkerHandle{h}, msg)
@@ -107,9 +104,13 @@ func (q *ReturnQueue) publish(handles []WorkerHandle, msg uint64) error {
 		}
 		i := bits.TrailingZeros64(available)
 		if q.state.CompareAndSwap(state, state|1<<i) {
-			batch := &q.slots[i]
-			n := copy(batch.handles[:], handles)
-			batch.count.Store(uint32(n))
+			// Single returns never touch batch storage, even under contention.
+			if msg != 0 {
+				q.ready[i].Store(uint64(handles[0]))
+			} else {
+				n := copy(q.slots[i][:], handles)
+				q.ready[i].Store(uint64(n))
+			}
 			return nil
 		}
 	}
@@ -145,19 +146,26 @@ func (w *Worker) Drain() (int, error) {
 	for pending != 0 {
 		i := bits.TrailingZeros64(pending)
 		pending &= pending - 1
-		batch := &q.slots[i]
-		count := batch.count.Load()
-		if count == 0 {
-			continue // producer is copying
+		word := q.ready[i].Load()
+		if word == 0 {
+			continue // producer has reserved the lane but has not published it
 		}
-		for _, h := range batch.handles[:count] {
-			if err := w.Free(h); err == nil {
+		if word>>32 != 0 {
+			if err := w.Free(WorkerHandle(word)); err == nil {
 				n++
 			} else if first == nil {
 				first = err
 			}
+		} else {
+			for _, h := range q.slots[i][:word] {
+				if err := w.Free(h); err == nil {
+					n++
+				} else if first == nil {
+					first = err
+				}
+			}
 		}
-		batch.count.Store(0)
+		q.ready[i].Store(0)
 		clearMask |= 1 << i
 	}
 	// Keep reservations until all reads finish. A concurrent submission
