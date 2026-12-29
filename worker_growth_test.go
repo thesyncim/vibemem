@@ -354,7 +354,7 @@ func TestReturnQueueInlineAndPending(t *testing.T) {
 	if err := q.Submit(hs[1:3]); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := w.Drain(); err != nil || n != 3 || q.state.Load() != 1 {
+	if n, err := w.Drain(); err != nil || n != 3 || q.state.Load() != drainStep|1 {
 		t.Fatal(n, err, q.state.Load())
 	}
 	q.ready[0].Store(uint64(hs[0]))
@@ -401,7 +401,7 @@ func TestWorkerReuseWithoutHeap(t *testing.T) {
 }
 
 // Fill every reservation with single returns, then reuse the same lanes for
-// batches, including the lane normally occupied by a packed handle. A batch
+// batches, including the mailbox normally used for a single handle. A batch
 // length must never look like a handle or survive another generation.
 func TestReturnQueueLaneReuse(t *testing.T) {
 	var q ReturnQueue
@@ -439,5 +439,116 @@ func TestReturnQueueLaneReuse(t *testing.T) {
 	}
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Hold the last mailbox in the middle of a batch copy. Published
+// overflow lanes must still drain, even when the sequence rolls over.
+func TestWorkerMailboxCopyInProgress(t *testing.T) {
+	var q ReturnQueue
+	var w Worker
+	c := workerConfig(64, 2*returnLanes+1)
+	c.Returns = &q
+	if err := w.Init(c); err != nil {
+		t.Fatal(err)
+	}
+	q.state.Store(^(drainStep - 1))
+	var hs [2*returnLanes + 1]WorkerHandle
+	for i := range hs {
+		h, _, err := w.Alloc(64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs[i] = h
+	}
+	for i := range frontLane {
+		if err := q.Submit(hs[2*i : 2*i+2]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !q.front.CompareAndSwap(0, frontCopying) {
+		t.Fatal("mailbox already occupied")
+	}
+	if err := q.SubmitOne(hs[2*returnLanes]); err != ErrReturnsFull {
+		t.Fatal(err)
+	}
+	if n, err := w.Drain(); err != nil || n != 2*frontLane || q.state.Load() != 0 {
+		t.Fatal(n, err, q.state.Load())
+	}
+	if q.shutdown() {
+		t.Fatal("closed during a batch copy")
+	}
+	if err := q.SubmitOne(hs[2*returnLanes]); err != nil {
+		t.Fatal(err)
+	}
+	copy(q.slots[frontLane][:], hs[2*frontLane:2*returnLanes])
+	q.front.Store(2)
+	if n, err := w.Drain(); err != nil || n != 3 {
+		t.Fatal(n, err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Race a mixture of stale singletons and batches against the only owner.
+// Every accepted publication must hold Close open and survive until Drain.
+func TestReturnQueueCloseWithOverflow(t *testing.T) {
+	for range 100 {
+		var q ReturnQueue
+		var w Worker
+		c := workerConfig(64, 1)
+		c.Returns = &q
+		if err := w.Init(c); err != nil {
+			t.Fatal(err)
+		}
+		h := WorkerHandle(1<<32 | uint64(c.ID)<<24)
+		start := make(chan struct{})
+		results := make(chan error, returnLanes)
+		for i := range returnLanes {
+			go func() {
+				<-start
+				if i%2 == 0 {
+					results <- q.SubmitOne(h)
+				} else {
+					results <- q.Submit([]WorkerHandle{h, h})
+				}
+			}()
+		}
+		close(start)
+		closed := w.Close()
+		accepted := 0
+		for range returnLanes {
+			switch err := <-results; err {
+			case nil:
+				accepted++
+			case ErrClosed:
+				if closed != nil {
+					t.Fatal("sender observed incomplete close", closed)
+				}
+			case ErrReturnsFull:
+				// A concurrent close can temporarily seal the eighth lane.
+				if closed == nil {
+					t.Fatal("full during successful close")
+				}
+			default:
+				t.Fatal(err)
+			}
+		}
+		if closed == nil {
+			if accepted != 0 {
+				t.Fatal("successful close lost a return")
+			}
+			continue
+		}
+		if closed != ErrReturnsPending || accepted == 0 {
+			t.Fatal(closed, accepted)
+		}
+		if n, err := w.Drain(); n != 0 || err != ErrDoubleFree {
+			t.Fatal(n, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

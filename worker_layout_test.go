@@ -64,11 +64,15 @@ func TestWorkerHandlePrefixAndFreeLinks(t *testing.T) {
 // Check the worst case per block. Comparing a single benchmark's peak
 // would miss growth for sparse configurations or partially filled blocks.
 func TestWorkerMemoryBudget(t *testing.T) {
-	if bits.UintSize != 64 {
-		t.Skip("64-bit directory")
+	limit := uintptr(3432)
+	if bits.UintSize == 32 {
+		limit = 2236
 	}
-	if w, q := reflect.TypeFor[Worker]().Size(), reflect.TypeFor[ReturnQueue]().Size(); w > 3432 || q > 2176 {
+	if w, q := reflect.TypeFor[Worker]().Size(), reflect.TypeFor[ReturnQueue]().Size(); w > limit || q > 2176 {
 		t.Fatalf("control storage exceeds v0.4.1: worker %d, queue %d", w, q)
+	}
+	if bits.UintSize != 64 {
+		return
 	}
 	for _, n := range []uint32{1, 2, 7, 31, 32, 63, 64, 127, 128, 129, 257, 4096, workerSlots} {
 		var cfg WorkerConfig
@@ -183,6 +187,7 @@ func TestWorkerAccountingWrap(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.allocs = ^uint64(0) - 1
+	w.frees = w.allocs
 	h, _, err := w.Alloc(37)
 	if err != nil {
 		t.Fatal(err)

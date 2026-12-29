@@ -93,20 +93,20 @@ type workerClass struct {
 type Worker struct {
 	payload, meta []byte
 	queue         *ReturnQueue
-	id            uint8
 	owned, closed bool
 	shift         uint8 // log2 metadata stride, zero until bound or once closed
 	epoch         uint32
-	// Single-class, non-adaptive workers have no directory lookup
-	// on completion. A zero limit selects the general layout.
-	singlePrefix, singleLimit uint32
-	live                      uint32 // bounded by NumSizeClasses * workerSlots
-	liveBytes                 int
-	allocs                    uint64
-	scores                    [256]uint8
-	classes                   [16]workerClass // class 15 is a zero-capacity sentinel
-	blocks                    [workerBlocks]workerBlock
+	// Exact owner/class prefix of the sole fixed class, or the
+	// impossible class-15 prefix below. Its limit is len(meta)/8.
+	singlePrefix  uint32
+	liveBytes     int
+	allocs, frees uint64
+	scores        [256]uint8
+	classes       [16]workerClass // class 15 is a zero-capacity sentinel
+	blocks        [workerBlocks]workerBlock
 }
+
+const workerMixedPrefix = ^uint32(0)
 
 // Init creates a worker with separate payload and metadata mappings on Unix.
 // On 64-bit Unix, mixed-size configurations above 1 MiB map payload blocks
@@ -247,8 +247,9 @@ func (w *Worker) bind(c WorkerConfig, buf, meta []byte, owned bool) error {
 	if !owned {
 		clear(meta)
 	}
-	w.payload, w.meta, w.queue, w.id = buf, meta, c.Returns, c.ID
+	w.payload, w.meta, w.queue = buf, meta, c.Returns
 	w.owned = owned
+	w.singlePrefix = workerMixedPrefix
 	w.shift = 3
 	if c.Adaptive {
 		w.shift = 4
@@ -261,7 +262,7 @@ func (w *Worker) bind(c WorkerConfig, buf, meta []byte, owned bool) error {
 			continue
 		}
 		if !c.Adaptive && w.classes[NumSizeClasses].blockBase == 1 {
-			w.singlePrefix, w.singleLimit = b.prefix, b.limit
+			w.singlePrefix = b.prefix
 		}
 		end := b.base + int(b.limit)*b.stride
 		w.blocks[b.blockBase].data = buf[b.base:end:end]
@@ -345,6 +346,7 @@ func (w *Worker) AllocFor(stream uint8, size int) (WorkerHandle, []byte, error) 
 		}
 		data, base = entry.data, entry.bias
 	}
+	// Even 15 full classes have under 128 MiB of ordinary metadata.
 	off := int(b.meta + uint32(i)*8)
 	slot := w.meta[off : off+8]
 	b.lanes[0] = binary.LittleEndian.Uint64(slot)
@@ -352,7 +354,6 @@ func (w *Worker) AllocFor(stream uint8, size int) (WorkerHandle, []byte, error) 
 	start := i*b.stride + base
 	end := start + size
 	w.allocs++
-	w.live++
 	w.liveBytes += size
 	return WorkerHandle(head&^workerRouteMask | uint64(b.prefix)), data[start:end:end], nil
 }
@@ -394,7 +395,6 @@ func (w *Worker) allocAdaptive(stream uint8, size int) (WorkerHandle, []byte, er
 	start := i*b.stride + entry.bias
 	end := start + size
 	w.allocs++
-	w.live++
 	w.liveBytes += size
 	return WorkerHandle(head&^workerRouteMask | uint64(b.prefix)), entry.data[start:end:end], nil
 }
@@ -415,8 +415,7 @@ func (w *Worker) slot(h WorkerHandle) (*workerClass, []byte) {
 // Compare all 32 generation bits together with the live bit. Free links
 // carry a valid generation for another slot, but never have the live bit.
 func workerMatches(word uint64, h WorkerHandle) bool {
-	// Bit 31 of a handle belongs to the owner, not to the generation.
-	return (word^(uint64(h)&^workerLive))>>31 == 1
+	return (word^(uint64(h)&workerGenMask))>>31 == 1
 }
 
 func liveSlot(slot []byte, h WorkerHandle) uint32 {
@@ -453,9 +452,8 @@ func (w *Worker) Free(h WorkerHandle) error {
 		return w.freeAdaptive(h)
 	}
 	b := &w.classes[uint64(h)>>20&15]
-	// Compute the metadata address independently of the prefix check.
-	i := uint32(h) & (workerSlots - 1)
-	if uint32(h)-b.prefix >= b.limit {
+	i := uint32(h) - b.prefix
+	if i >= b.limit {
 		return ErrDoubleFree
 	}
 	off := int(b.meta + i*8)
@@ -470,7 +468,7 @@ func (w *Worker) Free(h WorkerHandle) error {
 	binary.LittleEndian.PutUint64(slot, b.lanes[0])
 	b.lanes[0] = nextWorkerGeneration(h) | word&workerRouteMask | uint64(i)
 	w.liveBytes -= int(word & workerSizeMask)
-	w.live--
+	w.frees++
 	return nil
 }
 
@@ -496,7 +494,7 @@ func (w *Worker) freeAdaptive(h WorkerHandle) error {
 	binary.LittleEndian.PutUint64(slot, b.lanes[lane])
 	b.lanes[lane] = nextWorkerGeneration(h) | word&workerRouteMask | uint64(i)
 	w.liveBytes -= int(word & workerSizeMask)
-	w.live--
+	w.frees++
 	return nil
 }
 
@@ -536,9 +534,11 @@ func (w *Worker) Reissue(h WorkerHandle) (WorkerHandle, []byte, error) {
 	if w == nil || w.shift == 0 {
 		return 0, nil, ErrClosed
 	}
-	if w.singleLimit != 0 {
+	// Dedicated workers have no block bias or metadata displacement.
+	// Validate the prefix first so the class bits give the exact stride.
+	if w.singlePrefix != workerMixedPrefix {
 		i := uint32(h) - w.singlePrefix
-		if i >= w.singleLimit {
+		if i >= uint32(len(w.meta)/8) {
 			return 0, nil, ErrStaleHandle
 		}
 		off := int(i) * 8
@@ -553,14 +553,15 @@ func (w *Worker) Reissue(h WorkerHandle) (WorkerHandle, []byte, error) {
 		gen := nextWorkerGeneration(h)
 		binary.LittleEndian.PutUint64(slot, gen|uint64(uint32(word)))
 		w.allocs++
+		w.frees++
 		start := int(i) << (6 + (uint32(h) >> 20 & 15))
 		end := start + int(word&workerSizeMask)
 		return WorkerHandle(gen | uint64(uint32(h))), w.payload[start:end:end], nil
 	}
-	return w.reissueMixed(h)
+	return w.reissueGeneral(h)
 }
 
-func (w *Worker) reissueMixed(h WorkerHandle) (WorkerHandle, []byte, error) {
+func (w *Worker) reissueGeneral(h WorkerHandle) (WorkerHandle, []byte, error) {
 	b := &w.classes[uint64(h)>>20&15]
 	i := uint32(h) - b.prefix
 	if i >= b.limit {
@@ -585,6 +586,7 @@ func (w *Worker) reissueMixed(h WorkerHandle) (WorkerHandle, []byte, error) {
 	// the high four bytes can stall a subsequent eight-byte read.
 	binary.LittleEndian.PutUint64(slot, gen|uint64(uint32(word)))
 	w.allocs++
+	w.frees++
 	entry := &w.blocks[info>>workerSizeBits]
 	start := int(i)*b.stride + entry.bias
 	end := start + int(info&workerSizeMask)
@@ -612,9 +614,7 @@ func (w *Worker) Stats() WorkerStats {
 			p += cap(block.data)
 		}
 	}
-	// Reissue increments both totals, leaving the live count unchanged.
-	// Unsigned subtraction also preserves the totals across counter wrap.
-	return WorkerStats{int(w.live), w.liveBytes, p, cap(w.meta), w.allocs, w.allocs - uint64(w.live)}
+	return WorkerStats{int(w.allocs - w.frees), w.liveBytes, p, cap(w.meta), w.allocs, w.frees}
 }
 
 // Close refuses to unmap outstanding views. Drain remote returns first.
@@ -624,7 +624,7 @@ func (w *Worker) Close() error {
 		return nil
 	}
 	if !w.closed {
-		if w.live != 0 {
+		if w.allocs != w.frees {
 			return ErrLeakDetected
 		}
 		if w.queue != nil && !w.queue.shutdown() {
