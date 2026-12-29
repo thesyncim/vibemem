@@ -19,8 +19,33 @@ func TestPartialExtentIndex(t *testing.T) {
 	bin := &a.shards[0].classes[class]
 	check := func() {
 		t.Helper()
-		// Single owner, no concurrent mutation.
-		for pos, id := range bin.partialExtID {
+		// Single owner, no concurrent mutation. Stack positions share
+		// directory storage, so check that all memberships are disjoint.
+		var seen [8]bool
+		mark := func(id uint16) {
+			if int(id) >= len(bin.extents) || seen[id] {
+				t.Fatalf("invalid or duplicate index %d", id)
+			}
+			seen[id] = true
+		}
+		for pos := range bin.free {
+			id := bin.extents[pos].freeID
+			mark(id)
+			if bin.extents[id].data != nil {
+				t.Fatal("mapped free descriptor")
+			}
+		}
+		for pos := range bin.empty {
+			id := bin.extents[pos].emptyID
+			mark(id)
+			e := &bin.extents[id]
+			if e.data == nil || e.live != 0 {
+				t.Fatal("invalid empty descriptor")
+			}
+		}
+		for pos := range bin.partial {
+			id := bin.extents[pos].partialID
+			mark(id)
 			e := &bin.extents[id]
 			if int(e.partPos) != pos || e.live == 0 || e.live >= e.capacity || e.data == nil {
 				t.Fatalf("bad entry %d at %d, position=%d live=%d", id, pos, e.partPos, e.live)
@@ -28,8 +53,11 @@ func TestPartialExtentIndex(t *testing.T) {
 		}
 		for id := range bin.extents {
 			e := &bin.extents[id]
+			if seen[id] != (e.data == nil || e.live < e.capacity) {
+				t.Fatalf("wrong membership for descriptor %d", id)
+			}
 			if e.live > 0 && e.live < e.capacity {
-				if int(e.partPos) >= len(bin.partialExtID) || int(bin.partialExtID[e.partPos]) != id {
+				if int(e.partPos) >= bin.partial || int(bin.extents[e.partPos].partialID) != id {
 					t.Fatalf("missing partial extent %d", id)
 				}
 			}
@@ -103,29 +131,16 @@ func TestRemapMetadataBound(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			cached := 0
+			if bin.free != len(bin.extents) || bin.empty != 0 || bin.partial != 0 {
+				t.Fatal("unbalanced descriptor lists")
+			}
 			for _, e := range bin.extents {
 				if e.data != nil {
 					t.Fatal("mapping retained")
 				}
-				if e.free != nil {
-					cached++
-				}
-			}
-			want := 8
-			if size == 64 {
-				want = 1
-			}
-			if cached != want {
-				t.Fatalf("cached %d, want %d", cached, want)
 			}
 			if round == 1 {
 				a.Purge()
-				for _, e := range bin.extents {
-					if e.free != nil || e.gens != nil || e.reqSizes != nil {
-						t.Fatal("purge retained metadata")
-					}
-				}
 			}
 		}
 		if err := a.Close(); err != nil {
@@ -193,5 +208,121 @@ func TestConcurrentRemapHandoff(t *testing.T) {
 	a.Purge()
 	if s := a.Stats(); s.LiveObjects != 0 || s.MappedBytes != 0 || s.TotalAllocs != 2048 || s.TotalFrees != 2048 {
 		t.Fatal(s)
+	}
+}
+
+func TestSlotWordBoundaries(t *testing.T) {
+	if MemguardEnabled() {
+		t.Skip("no class bins")
+	}
+	for class, size := range sizeClassTable {
+		a := New(WithMaxEmptyExtentsPerBin(0))
+		count := extentSizeTable[class] / size
+		hs := make([]Handle, count)
+		for i := range hs {
+			h, p, err := a.AllocWithShard(0, size)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(p) != size || cap(p) != size {
+				t.Fatal("unclipped payload")
+			}
+			p[0], p[size-1] = byte(i), byte(i+1)
+			hs[i] = h
+		}
+		bin := &a.shards[0].classes[class]
+		if &bin.extents[0] != &bin.first[0] || bin.partial != 0 {
+			t.Fatal("first extent should be inline and full")
+		}
+		ext := &bin.extents[0]
+		if len(ext.data) != extentSizeTable[class] || cap(ext.data) < len(ext.data)+8*count || a.Stats().MappedBytes != uint64(cap(ext.data)) {
+			t.Fatal("mapping accounting")
+		}
+		for i, h := range hs {
+			p, ok := a.Bytes(h)
+			if !ok || p[0] != byte(i) || p[size-1] != byte(i+1) {
+				t.Fatalf("class %d slot %d", class, i)
+			}
+		}
+		h := hs[count-1]
+		if err := a.Free(h); err != nil {
+			t.Fatal(err)
+		}
+		sh, cl, id, slot, gen := splitHandle(h)
+		guessed := makeHandle(sh, cl, id, slot, nextGen(gen))
+		if _, ok := a.Bytes(guessed); ok {
+			t.Fatal("free-list link exposed as a size")
+		}
+		if err := a.Free(guessed); err != ErrDoubleFree {
+			t.Fatalf("free link: %v", err)
+		}
+		replacement, p, err := a.AllocWithShard(0, size-1)
+		if err != nil || replacement != guessed || cap(p) != size-1 {
+			t.Fatalf("reuse: %x %v", replacement, err)
+		}
+		hs[count-1] = replacement
+		for _, h := range hs {
+			if err := a.Free(h); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if s := a.Stats(); s.MappedBytes != 0 || s.LiveObjects != 0 || s.TotalAllocs != s.TotalFrees || s.LiveBytes != 0 {
+			t.Fatal(s)
+		}
+		if err := a.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRemapZeroHeap(t *testing.T) {
+	if !OutsideHeap() || MemguardEnabled() {
+		t.Skip("normal mmap path only")
+	}
+	a := New(WithMaxEmptyExtentsPerBin(0))
+	defer a.Close()
+	for _, size := range []int{64, 4096, MaxSizeClassBytes} {
+		n := testing.AllocsPerRun(100, func() {
+			h, p, err := a.AllocWithShard(0, size)
+			if err != nil {
+				panic(err)
+			}
+			p[size-1] = 1
+			if err := a.Free(h); err != nil {
+				panic(err)
+			}
+		})
+		if n != 0 {
+			t.Fatalf("size %d: %v heap allocations per remap", size, n)
+		}
+	}
+}
+
+// Compare with construction itself so this test isolates directory and slot
+// allocations. AllocsPerRun performs an unmeasured warmup of the OS registry.
+func TestFirstExtentHeapCost(t *testing.T) {
+	if !OutsideHeap() || MemguardEnabled() {
+		t.Skip("requires normal mmap path")
+	}
+	measure := func(use bool) float64 {
+		return testing.AllocsPerRun(25, func() {
+			a := New()
+			if use {
+				h, _, err := a.AllocWithShard(0, 64)
+				if err != nil {
+					panic(err)
+				}
+				if err := a.Free(h); err != nil {
+					panic(err)
+				}
+			}
+			if err := a.Close(); err != nil {
+				panic(err)
+			}
+		})
+	}
+	empty, first := measure(false), measure(true)
+	if first > empty {
+		t.Fatalf("first extent added heap allocations: empty=%g first=%g", empty, first)
 	}
 }

@@ -47,7 +47,7 @@ Safe for concurrent use across all methods. Callers must not retain or access sl
 | `WithStrictMode(enabled bool)` | Panics immediately on double-free, canary corruption, and `Close` leaks instead of only returning errors. |
 | `WithUnderflowGuard(enabled bool)` | Under `-tags memguard`, left-aligns user buffers so byte `0` touches the leading `PROT_NONE` guard page. |
 | `WithQuarantineLimit(maxEntries int, maxBytes int64)` | Under `-tags memguard`, overrides the default quarantine ring limits (`1,024` entries, `64 MiB`). Values `<= 0` keep defaults. |
-| `WithMaxEmptyExtentsPerBin(n int)` | Empty extents kept warm per `(shard, class)` bin before immediate `madvise`+`munmap` reclamation (default `1`, negative clamped to `0`). |
+| `WithMaxEmptyExtentsPerBin(n int)` | Empty extents kept warm per `(shard, class)` bin before immediate `munmap` reclamation (default `1`, negative clamped to `0`). |
 
 ### Methods
 
@@ -60,7 +60,7 @@ Safe for concurrent use across all methods. Callers must not retain or access sl
 | `Bytes(h Handle) ([]byte, bool)` | Returns the clipped `len == cap == reqSize` slice if `h` is live; otherwise increments `StaleHandles` and returns `(nil, false)`. |
 | `Free(h Handle) error` | Releases `h`. Rejects invalid/stale/double-frees with `ErrDoubleFree` (panics in strict/`memguard` mode). Checks redzone canary when enabled. |
 | `Purge() int` | Reclaims all empty mmap extents (or quarantined `memguard` mappings) and returns the count reclaimed. |
-| `Stats() Stats` | Returns a point-in-time snapshot of allocator counters. |
+| `Stats() Stats` | Samples counters across shards. Concurrent updates can span the scan. |
 | `AssertNoLeaks(t testingTB)` | Fails `t` if `LiveObjects`, `DoubleFrees`, or `CanaryViolations` is non-zero. |
 | `Close() error` | Idempotent. Unmaps all backing OS memory. Returns wrapped `ErrLeakDetected` if allocations were live (panics in strict/`memguard` mode with creation stacks under `memguard`). |
 
@@ -79,7 +79,7 @@ Safe for concurrent use across all methods. Callers must not retain or access sl
 | --- | --- | --- |
 | `LiveObjects` | `uint64` | Currently unfreed allocations (sharded + large). |
 | `LiveBytes` | `uint64` | Sum of exact requested bytes across live allocations. |
-| `MappedBytes` | `uint64` | Total currently mapped OS bytes (extents + large, or live + quarantined under `memguard`). |
+| `MappedBytes` | `uint64` | Total currently mapped OS bytes (extent payloads, slot tables, page rounding and large mappings, or live + quarantined under `memguard`). |
 | `ReclaimedBytes` | `uint64` | Cumulative bytes unmapped via extent decay, `Purge()`, or `Close()`. |
 | `ReclaimedExtents` | `uint64` | Cumulative extents (or `memguard` mappings) reclaimed. |
 | `Extents` | `uint64` | Currently mapped extent count (`0` under `memguard`). |
