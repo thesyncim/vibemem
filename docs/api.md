@@ -47,7 +47,7 @@ Safe for concurrent use across all methods. Callers must not retain or access sl
 | `WithStrictMode(enabled bool)` | Panics immediately on double-free, canary corruption, and `Close` leaks instead of only returning errors. |
 | `WithUnderflowGuard(enabled bool)` | Under `-tags memguard`, left-aligns user buffers so byte `0` touches the leading `PROT_NONE` guard page. |
 | `WithQuarantineLimit(maxEntries int, maxBytes int64)` | Under `-tags memguard`, overrides the default quarantine ring limits (`1,024` entries, `64 MiB`). Values `<= 0` keep defaults. |
-| `WithMaxEmptyExtentsPerBin(n int)` | Empty extents kept warm per `(shard, class)` bin before immediate `madvise`+`munmap` reclamation (default `1`, negative clamped to `0`). |
+| `WithMaxEmptyExtentsPerBin(n int)` | Empty extents kept warm per `(shard, class)` bin before immediate `munmap` reclamation (default `1`, negative clamped to `0`). |
 
 ### Methods
 
@@ -60,7 +60,7 @@ Safe for concurrent use across all methods. Callers must not retain or access sl
 | `Bytes(h Handle) ([]byte, bool)` | Returns the clipped `len == cap == reqSize` slice if `h` is live; otherwise increments `StaleHandles` and returns `(nil, false)`. |
 | `Free(h Handle) error` | Releases `h`. Rejects invalid/stale/double-frees with `ErrDoubleFree` (panics in strict/`memguard` mode). Checks redzone canary when enabled. |
 | `Purge() int` | Reclaims all empty mmap extents (or quarantined `memguard` mappings) and returns the count reclaimed. |
-| `Stats() Stats` | Returns a point-in-time snapshot of allocator counters. |
+| `Stats() Stats` | Samples counters across shards. Concurrent updates can span the scan. |
 | `AssertNoLeaks(t testingTB)` | Fails `t` if `LiveObjects`, `DoubleFrees`, or `CanaryViolations` is non-zero. |
 | `Close() error` | Idempotent. Unmaps all backing OS memory. Returns wrapped `ErrLeakDetected` if allocations were live (panics in strict/`memguard` mode with creation stacks under `memguard`). |
 
@@ -79,7 +79,7 @@ Safe for concurrent use across all methods. Callers must not retain or access sl
 | --- | --- | --- |
 | `LiveObjects` | `uint64` | Currently unfreed allocations (sharded + large). |
 | `LiveBytes` | `uint64` | Sum of exact requested bytes across live allocations. |
-| `MappedBytes` | `uint64` | Total currently mapped OS bytes (extents + large, or live + quarantined under `memguard`). |
+| `MappedBytes` | `uint64` | Total currently mapped OS bytes (extent payloads, slot tables, page rounding and large mappings, or live + quarantined under `memguard`). |
 | `ReclaimedBytes` | `uint64` | Cumulative bytes unmapped via extent decay, `Purge()`, or `Close()`. |
 | `ReclaimedExtents` | `uint64` | Cumulative extents (or `memguard` mappings) reclaimed. |
 | `Extents` | `uint64` | Currently mapped extent count (`0` under `memguard`). |
@@ -91,6 +91,26 @@ Safe for concurrent use across all methods. Callers must not retain or access sl
 | `CanaryViolations` | `uint64` | Redzone or alignment-gap canary mismatches detected on `Free`. |
 | `QuarantinedCount` | `uint64` | Quarantined `PROT_NONE` mappings under `-tags memguard`. |
 | `QuarantinedBytes` | `uint64` | Total bytes held in `memguard` quarantine. |
+
+## `LocalSlab`
+
+Use one zero-value `LocalSlab` per worker for fixed-size buffers. Call `Init(slotSize, capacity)` once. Never copy an initialized slab or share access across workers. `Alloc`, `Bytes`, `Free`, `LiveSlots`, `CapBytes` and `Close` follow the signatures below. Exhaustion returns false without spilling. Handles belong to their original slab. A slice expires on free or close.
+
+```go
+var pages vibemem.LocalSlab
+if err := pages.Init(4096, 64); err != nil {
+    return err
+}
+defer pages.Close()
+h, page, ok := pages.Alloc()
+if !ok {
+    return errors.New("page pool exhausted")
+}
+page[0] = 1
+return pages.Free(h)
+```
+
+Both slab types include eight bytes per slot for metadata in the mapping. `CapBytes` reports the whole mapping including page rounding. Non-Unix systems use a Go slice as backing storage.
 
 ## `Slab`
 
@@ -346,7 +366,46 @@ Zero CGO, zero `"unsafe"`, standard library only.
   - `func DefaultCodec() PageCodec` — CRC32C-authenticated 40-byte header + 4-byte trailer storing the full 16-byte `StoreID`.
   - `func CompareRecord(a, b Record) int`
   - `func EncodeRunPage(...) ([]byte, error)` / `OpenRunPage(...) (RunPageView, error)`
-  - `func NewRunBuilder(...) (*RunBuilder, error)` / `NewStreamingRunBuilder(...) (*RunBuilder, error)` (`Add`, `Finish`)
-  - `func NewRunSet(...) (*RunSet, error)` (`Add`, `Finish`)
+  - `func NewRunBuilder(...) (*RunBuilder, error)` / `NewStreamingRunBuilder(...) (*RunBuilder, error)` (`Add`, `Finish`, `FinishReuse`)
+  - `func NewRunSet(...) (*RunSet, error)` (`Add`, `Finish`, `FinishReuse`)
   - `func MergePair(...) (Region, error)` / `MergeRuns(...) (Region, error)`
   - `func ForEachMerged(...) error` — ordered streaming consumer verifying contiguity, ordinals, and strict ascending order.
+
+
+### Repeated streaming merges
+
+Flush the streaming builder with `builder.Finish()` before calling `set.FinishReuse()`. The latter empties the ladder on success and retains one merge workspace. Reuse the same builder, set and staging pool for the next batch once consumers have finished with the previous output. Call `set.Finish()` on the empty ladder to drop scratch. A rejected merge preserves the ladder for retry. The sink owns any pages already staged and must handle abandoned output.
+
+## Worker
+
+Use a zero-value Worker per event loop when you can bound the number of live
+buffers by size class. For one fixed size and local frees, LocalSlab has less
+work per operation. For concurrent allocation from the same pool use Allocator.
+See [ExampleWorker](../worker_example_test.go) for a complete lifecycle.
+
+1. Set Slots at each SizeClassIndex you need (up to 1,048,576 per class).
+   Init maps payload and slot metadata separately on Unix. Other targets use
+   heap slices. To reuse budgeted storage, pass InitRegion an exclusive region
+   of at least the sum returned by Layout. Keep its lease through Close.
+   InitRegion clears the metadata. Buffer contents can include previous data.
+2. Keep the Worker on one goroutine. Never copy an initialized Worker or queue.
+   Alloc returns ErrWorkerFull when its class is full. Drain, apply backpressure
+   or free local buffers before retrying. Stats counts pending returns as live.
+3. For remote consumers, assign unique IDs across communicating workers and
+   supply a fresh ReturnQueue per owner. Transfer the view and handle together
+   with synchronization. Finish all view access before Submit. Submit accepts
+   1–32 live handles belonging to that owner. On error the sender retains all
+   handles. On ErrReturnsFull arrange for the owner to Drain before retrying.
+   Eight batches can be outstanding. Only Submit is concurrent.
+4. Drain processes ready batches in unspecified order. It checks generations
+   and continues past errors. Never resubmit a successful batch. Stop producers,
+   drain and free all live slots before Close. Never reuse views after return
+   or handles across worker lifetimes. The 32-bit generation wraps and skips zero.
+   Handles are for trusted callers.
+
+Adaptive doubles per-slot storage from 8 to 16 bytes. Pass stable stream IDs
+to AllocFor and call AdvanceEpoch at meaningful application boundaries.
+Trim scans issued ranges and advises whole idle payload pages on owned Unix
+mappings. Its count measures advice, which may repeat across calls. Measure RSS
+separately. Schedule it outside latency-sensitive loops. Worker honors poison
+on free and provides no guard pages or redzones.

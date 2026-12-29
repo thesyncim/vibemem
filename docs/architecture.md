@@ -6,8 +6,8 @@
 
 `Allocator` partitions small and medium allocations across `NumShards = 32` independent shards (`allocShard`):
 
-- Each `allocShard` contains `NumSizeClasses = 15` `classBin` instances, each protected by its own `sync.Mutex` and padded (`[56]byte`) to isolate hot bin state across cache lines.
-- Each `allocShard` holds its own atomic `liveObjects`, `liveBytes`, `totalAllocs`, `totalFrees`, and `doubleFrees` counters with trailing `[88]byte` padding, eliminating cross-core counter cache-line bouncing on `Alloc`/`Free`. `Stats()` aggregates shard counters on read.
+- Each shard has 15 independently locked bins. On 64-bit targets a bin fits its first extent descriptor in a 128-byte structure. Each additional directory allocation grows geometrically.
+- Each shard counts live bytes, allocations and frees. `Stats()` reads frees before allocations and derives the number of live objects from the difference. A concurrent snapshot can span several updates. Quiescent counters are exact.
 - Callers on pinned event loops or reactors use `AllocWithShard(shard, size)` / `AcquireWithShard(shard, size)` directly.
 - General callers (`Alloc` / `Acquire`) select a shard via a `sync.Pool` storing pointers to pre-allocated `shardToken` entries inside `Allocator`. Because `sync.Pool` maintains per-P private slots, steady-state shard selection performs zero heap allocations and avoids global atomic contention.
 
@@ -15,7 +15,7 @@
 
 Requests in `[1, MaxSizeClassBytes]` (`1..1,048,576` B) map to one of 15 power-of-two size classes in O(1) via `bits.Len(uint(size - 1))`. Requests exceeding `MaxSizeClassBytes` bypass extent bins and use direct anonymous `mmap` mappings tracked in `largeTable`.
 
-| Class | Slot Size | Extent Size | Slots / Extent |
+| Class | Slot Size | Payload per extent | Slots / Extent |
 | ---: | ---: | ---: | ---: |
 | 0 | 64 B | 256 KiB | 4,096 |
 | 1 | 128 B | 256 KiB | 2,048 |
@@ -33,22 +33,22 @@ Requests in `[1, MaxSizeClassBytes]` (`1..1,048,576` B) map to one of 15 power-o
 | 13 | 512 KiB | 2 MiB | 4 |
 | 14 | 1 MiB | 2 MiB | 2 |
 
-Every extent size is a multiple of 256 KiB, aligning cleanly with both 4 KiB (Linux) and 16 KiB (Apple Silicon) OS page sizes.
+The table shows usable payload. For a class with N slots the allocator requests one mapping of payload bytes plus 8 × N bytes, rounded up to the OS page size. On a 16 KiB page system the 64-byte class maps 288 KiB and the 4 KiB class maps 272 KiB. `MappedBytes` includes the tail and page rounding. Physical residency depends on which pages have been touched.
 
-Each `extent` maintains:
+The tail stores one little-endian word per slot. The upper half holds its 25-bit generation. The lower half holds either the exact request size or a next-free index with bit 31 set. A zero word means the slot has never been used. First use walks untouched slots in order. Freed slots link back to the next available index. An allocation returns a slice whose capacity ends at the request boundary.
 
-- `data []byte` — backing anonymous `mmap` mapping (contains no Go pointers, invisible to GC).
-- `free []uint16` — LIFO stack of free slot indices.
-- `freeBits []uint64` — exact 1-bit-per-slot free bitmap (`1` = free, `0` = live).
-- `gens []uint32` — monotonic 25-bit generation counter per slot (range `1..33,554,431`; wraps past `0`).
-- `reqSizes []uint32` — exact requested byte length per slot so `Bytes(h)` returns the clipped slice and `Stats().LiveBytes` stays byte-exact on `Free`.
+The Go directory holds mapping references, counts and generation history. Three 16-bit fields per directory entry provide storage for the bin’s partial, empty and unmapped index stacks. Stack positions are independent of descriptor identity. Removal from the partial stack moves the last entry into the gap and repairs its back-reference under the bin lock.
+
+When several extents have room, allocation samples the two ends of the partial list and uses the fuller one. This can let short-lived extents drain without moving live buffers. It cannot compact existing handles or eliminate size-class rounding.
 
 ## Extent Decay and RSS Reclamation
+
+Unmapping releases the slot table with the payload. The directory preserves the generation high-water mark for remapping and reuses its storage until close. Generations wrap after 25 bits. Handles must remain scoped to their allocator and lifetime.
 
 When the last live slot in an extent is freed (`ext.live == 0`):
 
 - If the bin holds fewer than `maxEmptyExtBin` (default `1`) empty extents, the extent stays warm for zero-syscall reuse.
-- Otherwise, `releaseExtentLocked` invokes `madvise(MADV_DONTNEED)` followed by `munmap`, records `prevGen` so recycled extent indices never alias stale handles, and increments `ReclaimedExtents` and `ReclaimedBytes`.
+- Otherwise the allocator unmaps the entire extent. A failed unmap leaves the slot links intact for reuse or a later purge.
 
 Calling `Purge()` reclaims all remaining warm empty extents across all shards and classes. In `-tags memguard` mode, `Purge()` unmaps quarantined `PROT_NONE` mappings while preserving lightweight stack tombstones for double-free diagnostics. `Close()` unmaps all extents and large mappings unconditionally.
 
@@ -74,7 +74,7 @@ bits 35..38 ( 4 bits): class  (15)
 bits 39..63 (25 bits): gen    (1..33,554,431; never 0)
 ```
 
-`Free(h)` validates both `gens[slot] == gen` and `!isFree(slot)` under the bin lock, rejecting zero, stale, out-of-range, and already-freed handles with `ErrDoubleFree` (or panicking under `WithStrictMode(true)` / `-tags memguard`).
+`Free(h)` validates the generation and live request size in the slot word under the bin lock, rejecting zero, stale, out-of-range, and already-freed handles with `ErrDoubleFree` (or panicking under `WithStrictMode(true)` / `-tags memguard`).
 
 `Lease` is a value struct `{alloc *Allocator, handle Handle, buf []byte}`. Returning it by value keeps warm `Acquire`/`Release` at `0 B/op, 0 allocs/op`. Calling `Release()` twice on the same `Lease` variable is idempotent; releasing a copied alias hits strict double-free detection.
 
@@ -113,6 +113,7 @@ On Unix builds with `-tags memguard` (`memguard_unix.go`), `Allocator` routes ev
 
 ## Auxiliary Components (root package `vibemem`)
 
+- `LocalSlab` stores a generation and free-list link in eight bytes per slot after the payload. Live slots link to themselves. A high-water mark lets untouched slots stay uninitialized. This keeps slot metadata outside the Go heap on Unix. The owning worker must serialize use, including teardown.
 - `Slab`: fixed-slot allocator over a single anonymous `mmap` block with 8-byte aligned slots, 64-bit generation-tagged `SlabHandle`, optional mutex (`threadSafe`), and poison-on-free.
 - `TieredSlab`: sorted array of `Slab` tiers returning value-type `SlabLease`. Allocation falls through exact-fit tier -> larger tier -> anonymous `mmap` spill -> Go-heap fallback. `AcquireTier` strictly restricts allocation to a single tier.
 - `ByteVec`: pointer-free packed byte vector (`data []byte` + `offs []uint32`, `len(items)+1` boundaries). Backed by `*Allocator` via `Lease` when non-nil, or Go heap when nil.
@@ -127,7 +128,7 @@ Package `github.com/thesyncim/vibemem/memlife` provides a pluggable allocator in
 - **Backends**:
   - `HeapBackend` — Go byte slices; serves as fallback and executable contract reference.
   - `MmapBackend` — anonymous page-rounded `syscall.Mmap` mappings on Unix (heap fallback on `!unix`).
-  - `VibeMemBackend` — delegates `Alloc` and `NewArena` to a sharded `*vibemem.Allocator`, exposing `Purge()` and `Stats()`.
+  - `VibeMemBackend` — delegates `Alloc` and `NewArena` to a sharded `*vibemem.Allocator`, exposing `Purge()` and `Stats()`. Closing the backend purges empty extents immediately. Outstanding regions and arenas remain usable. Their final release triggers another purge to reclaim newly empty extents and guard quarantine entries.
 - **Tagged pools and structures**: `Pool[T]` (bounded generic `sync.Pool` wrapper with `reset` drop hook), `BytePool` (zero-boxing `*[]byte` pool using `vibekit/bufpoison` on return), `OffHeapSlab`, `TieredSlab`, and `ByteVec` (all charged to `memlife.Tag`).
 
 ## Disk-Backed Scratch Spilling (`spill`)
@@ -199,3 +200,23 @@ Package `github.com/thesyncim/vibemem/extsort` is a zero-`unsafe`, stdlib-only e
 - **Bounded run builder**: `RunBuilder` caps unsorted windows by both descriptor count and key-arena bytes, sorting and OR-coalescing duplicate keys into contiguous authenticated run pages.
 - **64-level binary ladder & k-way merge**: `RunSet` merges equal-level runs immediately (`O(log runs)` descriptors and rewrite work); `MergeRuns` performs multi-pass fixed-fan-in (`MaxFanIn = 64`) merges rediscovering run boundaries purely from page headers.
 - **`ForEachMerged`**: Streams merged records in ascending order while validating contiguity, page ordinals, termination flags, and strict inter-page ordering.
+
+## Worker ownership and placement
+
+Each size class has a fixed payload base and a metadata base. A handle selects
+a slot by index within the class. Resolving it checks owner, bounds, live size
+and generation before exposing a capacity-clipped view. Each lane keeps 16
+indices locally and chains surplus free indices through idle metadata words.
+The owner updates counters directly. No TLS lookup, thread pinning, background
+goroutine or queue polling is required to allocate or free locally.
+
+Adaptive placement learns from age at free, including time queued for return.
+Long-lived streams grow from the high end of each class and short-lived ones
+from the low end. Either can reuse the other's free slots at capacity. This
+can concentrate survivors without moving live views. Incorrect predictions
+can leave mixed pages and add bookkeeping cost.
+
+A producer reserves a free queue slot by atomic compare-and-swap, copies its
+handles and publishes the ready bit. The owner reads only published slots and
+clears both bits after processing. Shutdown requires an empty reservation
+mask, so it cannot race past a producer holding an unpublished slot.

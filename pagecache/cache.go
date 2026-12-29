@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"math/bits"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -655,16 +656,28 @@ func (c *Cache) ReadBackend() ReadBackend {
 	return ReadBackend(c.readBackend.Load())
 }
 
-// Stats returns a consistent point-in-time snapshot of cache counters.
+// Stats returns a snapshot of cache counters. Concurrent fast-path hits
+// and pins are sampled independently and may change during the scan.
 func (c *Cache) Stats() Stats {
 	if c == nil {
 		return Stats{}
 	}
 	c.mu.Lock()
 	var hits uint64 = c.cacheHitsBase.Load()
+	// Snapshot each slot once for reporting. Never use this snapshot to
+	// make eviction or reclamation decisions. Fast pins can change while
+	// c.mu is held, just as they can during the frame walk.
+	var pinned [numPinShards]uint32
+	n := 0
 	for i := range c.pinSlots {
 		hits += c.pinSlots[i].hits.Load()
+		if id := c.pinSlots[i].frame.Load(); id != 0 {
+			pinned[n] = id
+			n++
+		}
 	}
+	slots := pinned[:n]
+	slices.Sort(slots)
 	var queueDepth uint64
 	if c.prefetch != nil {
 		queueDepth = uint64(c.prefetch.Len())
@@ -716,10 +729,19 @@ func (c *Cache) Stats() Stats {
 			stats.ResidentBytes += uint64(frame.length())
 			stats.ReservedBytes += uint64(frame.reservationSpan) * uint64(c.options.PageSize)
 		}
-		if pins := c.framePinCount(i, frame); pins != 0 {
+		pins := uint64(frame.pins.Load())
+		// Slots contain frame index + 1. Some sampled indices may be
+		// skipped by the directory walk. Count duplicates individually.
+		for len(slots) != 0 && slots[0] <= uint32(i+1) {
+			if slots[0] == uint32(i+1) {
+				pins++
+			}
+			slots = slots[1:]
+		}
+		if pins != 0 {
 			stats.PinnedPages++
 			stats.PinnedFrames++
-			stats.Pins += uint64(pins)
+			stats.Pins += pins
 		}
 		hits += uint64(frame.hits.Load())
 		frame.lock.Unlock()

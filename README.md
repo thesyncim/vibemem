@@ -6,7 +6,7 @@ A pure-Go, zero-CGO off-heap memory management suite modeled on `jemalloc`, with
 - **Zero `"unsafe"` imports** in `vibemem`, `memlife`, `scratchlease`, `storemem`, `arena`, `pagecache`, and `extsort`; `spill` isolates `"unsafe"` to 2 Unix `mmap` files (`spill/mmap_unix.go`, `spill/trim_darwin.go`), and `arenapool` isolates `"unsafe"` to `arenapool/pool_unix.go` (`mincore` + pointer identity)
 - **Minimal dependencies**: `golang.org/x/sys` (`v0.47.0`), `github.com/thesyncim/vibekit` (`v0.2.0`, `bufpoison`), `github.com/thesyncim/vibejson` (`v0.11.1`, `x/byteview`)
 - **GC-invisible storage**: anonymous `mmap` extents on Unix (Go-heap fallback on `!unix`)
-- **OS RSS reclamation**: `madvise(MADV_DONTNEED)` + `munmap` on idle extent decay, `Purge()`, and `Close()`
+- **OS RSS reclamation**: `munmap` on idle extent decay, `Purge()`, and `Close()`
 - **SIMD acceleration** (`GOEXPERIMENT=simd`, Go 1.27 `simd/archsimd`): NEON 128-bit (`arm64`) and runtime-guarded AVX2 256-bit (`amd64`) kernels for buffer poisoning and keyed canary verification
 - **Hardware guard-page sanitizer** (`-tags memguard`): pure `unix.Mmap` + `unix.Mprotect(PROT_NONE)` for immediate `SIGSEGV` on use-after-free and out-of-bounds access
 
@@ -21,7 +21,7 @@ A pure-Go, zero-CGO off-heap memory management suite modeled on `jemalloc`, with
 
 | Package | `unsafe` | Purpose |
 | --- | --- | --- |
-| `github.com/thesyncim/vibemem` | None | Sharded `jemalloc`-style off-heap allocator (`Allocator`, `Lease`, `Handle`, `Slab`, `TieredSlab`, `ByteVec`) |
+| `github.com/thesyncim/vibemem` | None | Sharded `jemalloc`-style off-heap allocator (`Allocator`, `Lease`, `Handle`, `LocalSlab`, `Slab`, `TieredSlab`, `ByteVec`) |
 | `github.com/thesyncim/vibemem/memlife` | None | Tag-based lifecycle/leak tracking, `Backend`/`Arena`/`Region`, `VibeMemBackend`, `MmapBackend`, `HeapBackend`, `OffHeapSlab`, `TieredSlab`, `ByteVec`, `Pool`/`BytePool` |
 | `github.com/thesyncim/vibemem/spill` | 2 Unix files | Unlinked scratch `File` with `mmap`-backed `Log`, `Array`, `Index`, and unmapped `Scratch` (zero-page retired address pool) |
 | `github.com/thesyncim/vibemem/scratchlease` | None | Bounded, single-owner scratch buffer pools: `Pool[T]` (8 cache-line-padded atomic slots), `Elastic[T]` (up to 64 stacked buffers), and `WithFirst[T]` (inline + elastic spare) |
@@ -38,6 +38,8 @@ A pure-Go, zero-CGO off-heap memory management suite modeled on `jemalloc`, with
 | `Allocator` | Sharded `jemalloc`-style allocator (32 cache-line-padded shards, 15 segregated classes 64 B..1 MiB, direct-`mmap` for > 1 MiB) |
 | `Lease` | Value-type RAII handle returned by `Acquire` / `AcquireWithShard` (idempotent `Release()`, `0 B/op, 0 allocs/op`) |
 | `Handle` | 64-bit generation-tagged handle (`gen \| class \| shard \| extent \| slot`; `0` always invalid) |
+| [`Worker`](docs/api.md#worker) | One owner with bounded size classes, optional remote returns and lifetime-aware placement. |
+| [`LocalSlab`](docs/api.md#localslab) | One worker per slab. On Unix both payload and slot metadata live in the mapping. No locks in allocation or free. |
 | `Slab` | Fixed-slot off-heap slab (optional mutex for single-owner or concurrent use) |
 | `TieredSlab` | Sorted size-classed `Slab` tiers with anonymous `mmap` spill and Go-heap fallback |
 | `ByteVec` | Pointer-free packed byte vector backed optionally by `*Allocator` |
@@ -149,9 +151,9 @@ Measured in an external CGO test harness (`GOEXPERIMENT=simd`, `-count=1`) linki
 
 ### GC Impact
 
-Allocating and faulting in **128 MiB** (512 × 256 KiB) from `Allocator` (`TestAllocatorZeroGCHeapImpact`):
-- `goHeapDelta`: **~52 KiB** (metadata slices only)
-- `gcCyclesDelta`: **0**
+On Unix each extent stores its slot table in the same anonymous mapping as its payload. The first descriptor per bin fits inside the allocator. Reusing established bins with `AllocWithShard` avoids Go heap allocation on the normal path. Allocator construction, directory growth, the large-allocation map, automatic shard selection after pool eviction, diagnostics and non-Unix fallback can allocate. Use [LocalSlab](docs/api.md#localslab) for fixed-capacity single-owner workers.
+
+Measure the full lifecycle with `BenchmarkAllocatorFootprint` and steady-state reuse with `BenchmarkBufferRing`. The former includes construction and reports mapped bytes separately from Go B/op.
 
 ## Verification
 
