@@ -367,6 +367,10 @@ type largeTable struct {
 // in leading and trailing PROT_NONE guard pages with quarantine and full
 // allocation/free call-stack tracking.
 type Allocator struct {
+	// Start the shard array at offset zero so an aligned allocator keeps
+	// the lock and inline descriptor in one 128-byte cache line.
+	shards [NumShards]allocShard
+
 	canaryEnabled  bool
 	strictMode     bool
 	maxEmptyExtBin int
@@ -374,8 +378,6 @@ type Allocator struct {
 
 	guard *memguardState
 
-	// Sharded magazines (32 shards, cache-line padded).
-	shards    [NumShards]allocShard
 	tokens    [NumShards]shardToken
 	shardPool sync.Pool
 	rr        atomic.Uint64
