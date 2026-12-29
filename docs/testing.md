@@ -24,6 +24,11 @@ done
 GOOS=linux GOARCH=amd64 GOEXPERIMENT=simd go build ./...
 GOOS=darwin GOARCH=arm64 GOEXPERIMENT=simd go build ./...
 GOOS=windows GOARCH=amd64 go test -c -o /dev/null .
+GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./memlife
+GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./spill
+GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./scratchlease
+GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./storemem
+GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./arena
 ```
 
 ## Test Coverage
@@ -95,10 +100,27 @@ Under `go test -tags memguard -v -count=1 ./...`, each failure mode spawns an is
 - `scratch_darwin_test.go` — verifies Darwin scratch truncation happens only on final close.
 - `example_test.go` (`//go:build unix`) — `ExampleLog`, `ExampleArray`, `ExampleIndex`.
 
+### Bounded Scratch Leasing (`scratchlease/`)
+
+- `pool_test.go` — `TestLeaseOverlap` (24-goroutine race), `TestBounded`, `TestWithFirstDoubleFreeAndNilRelease`.
+- `elastic_test.go` — `TestElasticBounded` (inline/overflow boundary, GC survival, pointer clearing), `TestWithFirstSurge` (64 warm leases at 0 allocs), `TestElasticConcurrentRaceAndZeroAllocs`.
+- `pool_pad_test.go` — `TestPoolZeroAllocsAndStress`, `BenchmarkPoolGetPutParallel` (64 B vs 128 B stride).
+- `example_test.go` — `ExamplePool`, `ExampleElastic`, `ExampleWithFirst`.
+
+### Anonymous Metadata Blocks (`storemem/`)
+
+- `block_test.go` — `TestBlock`, `TestBlockZeroAndNegativeSizeAndNilReceiver`, `TestMappedBytesTracksLiveBlocks`, `TestBlockDebugTrackingAndConcurrent`, `TestMappedBytesUnchangedOnErrors`, `TestMappedBytesAllocatesNothing`.
+- `example_test.go` — `ExampleAllocate`.
+
+### Immutable Slab Arenas and Generational Pools (`arena/`)
+
+- `arena_test.go` — `TestByteSlabArenaMultiSlabAndOversized`, `TestByteSlabArenaZeroAllocsWarmAndResetExact`, `TestByteSlabArenaOffHeapLifecycleAndZeroLeak` (0 allocs warm, value-copy `Release`, `memlife.AssertDeltaZero`), `TestByteSlabArenaConcurrentIndependent`, `TestGenPoolLifecycleAndZeroAllocs`.
+- `example_test.go` — `ExampleByteSlabArena`, `ExampleGenPool`.
+
 ## Benchmark Reproduction
 
 ```bash
 go test -run=^$ -bench=BenchmarkAllocator -benchmem -count=3 .
 GOEXPERIMENT=simd go test -run=^$ -bench='Benchmark(PoisonFill|VerifyCanary)' -benchmem -count=3 .
-go test -run=^$ -bench=. -benchmem -count=1 ./memlife ./spill
+go test -run=^$ -bench=. -benchmem -count=1 ./memlife ./spill ./scratchlease
 ```

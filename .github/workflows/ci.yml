@@ -59,3 +59,6 @@ jobs:
           GOOS=windows GOARCH=amd64 go test -c -o /dev/null .
           GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./memlife
           GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./spill
+          GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./scratchlease
+          GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./storemem
+          GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./arena

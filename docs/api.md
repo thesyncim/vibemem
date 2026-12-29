@@ -221,3 +221,60 @@ Package import path: `github.com/thesyncim/vibemem/spill`
 ## `Scratch`
 
 - `type Scratch struct` — unmapped, unlinked scratch file (`OpenScratch(dir string) (Scratch, error)`, `Close() error`; on Unix also `Truncate(int64) error`, `ReadAt([]byte, int64) (int, error)`, `WriteAt([]byte, int64) (int, error)`).
+
+---
+
+# Package `scratchlease`
+
+Package import path: `github.com/thesyncim/vibemem/scratchlease`
+
+All types are safe for concurrent use; do not copy after first use.
+
+- `type Pool[T any] struct` — up to 8 idle pointers in 128-byte-strided atomic slots.
+  - `(*Pool[T]).Get() *T` — returns an idle buffer or `nil`.
+  - `(*Pool[T]).Put(t *T) bool` — returns `false` for `nil` or full pool.
+- `type Elastic[T any] struct` — LIFO stack of up to 64 idle pointers (8 inline + lazy 56 overflow).
+  - `(*Elastic[T]).Get() *T` — returns an idle buffer or `nil`.
+  - `(*Elastic[T]).Put(t *T) bool` — returns `false` for `nil` or full stack.
+- `type WithFirst[T any] struct` — 1 inline buffer plus `Elastic[T]` spare.
+  - `(*WithFirst[T]).Acquire() *T` — returns a zeroed buffer owned exclusively by the caller.
+  - `(*WithFirst[T]).Release(b *T)` — zeroes `b` and returns it; nil or duplicate inline releases record a double-free under `memlife.TagScratchLease`.
+
+---
+
+# Package `storemem`
+
+Package import path: `github.com/thesyncim/vibemem/storemem`
+
+- `func MappedBytes() uint64` — live bytes mapped outside the Go heap (`memlife.TagStoreMem`); single atomic load.
+- `func Allocate(size int) (*Block, error)` — allocates a zeroed fixed-size byte block (`mmap` on Unix, Go heap elsewhere).
+- `type Block struct` — not safe for concurrent `Close` and use.
+  - `(*Block).Bytes() []byte` — mutable view; invalid after `Close`.
+  - `(*Block).Len() int`
+  - `(*Block).OutsideHeap() bool`
+  - `(*Block).Close() error` — idempotent; leaves state intact if unmap fails.
+
+---
+
+# Package `arena`
+
+Package import path: `github.com/thesyncim/vibemem/arena`
+
+- Constants: `DefaultByteSlabMinBytes = 4 << 10`, `DefaultByteSlabMaxBytes = 256 << 10`.
+- `type ByteSlabArena struct` — zero-value ready, not safe for concurrent use.
+  - `(*ByteSlabArena).EnableOffHeap(pool *memlife.TieredSlab, tier int)` — opts into leasing slabs matching `tier`'s slot size (`nil` disables).
+  - `(*ByteSlabArena).Alloc(need int) []byte` — clipped `len == cap == need` slice from immutable slab.
+  - `(*ByteSlabArena).AppendBytes(src []byte) []byte`
+  - `(*ByteSlabArena).AppendString(s string) string` — zero extra heap allocation via `vibejson/x/byteview`.
+  - `(*ByteSlabArena).Reset()` — retains warmed slabs and off-heap leases.
+  - `(*ByteSlabArena).ScrubAndReset()` — zeros used bytes before resetting lengths.
+  - `(*ByteSlabArena).ResetExact(need int)` — single-slab fast path for known upfront size.
+  - `(*ByteSlabArena).Release()` — idempotent; releases leased off-heap slots and drops storage.
+  - `(*ByteSlabArena).Len() int`, `Cap() int`, `SlabCount() int`, `LargeSlabCount() int`.
+- `type GenPool[T any] struct` — zero-value ready, not safe for concurrent use.
+  - `(*GenPool[T]).Retire(chunk []T)` — parks empty chunks in `free`, non-empty chunks in `retired`.
+  - `(*GenPool[T]).Take(need, prevCap, minCap, maxCap int) []T` — newest-first reuse satisfying `ChunkCap`.
+  - `(*GenPool[T]).Recycle(installedCap int)` — promotes chunks `>= installedCap`, clears and drops smaller chunks, trims to high-water `Peak()`.
+  - `(*GenPool[T]).Drop()`
+  - `(*GenPool[T]).Peak() int`, `FreeCount() int`, `RetiredCount() int`.
+- `func ChunkCap(prev, need, minCap, maxCap int) int` — overflow-safe geometric growth clamped to `[minCap, maxCap]`, then at least `need`.

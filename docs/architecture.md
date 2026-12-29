@@ -1,6 +1,6 @@
 # Architecture
 
-`vibemem` provides off-heap memory allocation, lifecycle tracking (`memlife`), and `mmap`-backed scratch spilling (`spill`) in pure Go with zero CGO. The root package `vibemem` and `memlife` have zero `unsafe` imports; `spill` isolates `unsafe` to two Unix `mmap` files (`spill/mmap_unix.go` and `spill/trim_darwin.go`). Dependencies are `golang.org/x/sys`, `github.com/thesyncim/vibekit/bufpoison` (used by `memlife`), and `github.com/thesyncim/vibejson/x/byteview` (used by `spill` on Unix). On Unix platforms, backing memory comes from anonymous `mmap` mappings outside the Go garbage-collected heap. On non-Unix platforms (`!unix`), allocation falls back to Go byte slices while preserving identical API semantics.
+`vibemem` provides off-heap memory allocation, lifecycle tracking (`memlife`), `mmap`-backed scratch spilling (`spill`), bounded scratch buffer leasing (`scratchlease`), anonymous metadata blocks (`storemem`), and immutable slab/generational arenas (`arena`) in pure Go with zero CGO. The `vibemem`, `memlife`, `scratchlease`, `storemem`, and `arena` packages have zero `unsafe` imports; `spill` isolates `unsafe` to two Unix `mmap` files (`spill/mmap_unix.go` and `spill/trim_darwin.go`). Dependencies are `golang.org/x/sys`, `github.com/thesyncim/vibekit/bufpoison` (used by `memlife`), and `github.com/thesyncim/vibejson/x/byteview` (used by `arena` and `spill` on Unix). On Unix platforms, backing memory comes from anonymous `mmap` mappings outside the Go garbage-collected heap. On non-Unix platforms (`!unix`), allocation falls back to Go byte slices while preserving identical API semantics.
 
 ## Sharded Magazines
 
@@ -147,3 +147,26 @@ Package `github.com/thesyncim/vibemem/spill` keeps working sets in unlinked scra
   - `Array` — fixed-width records (`1..64 KiB`) supporting `Append`, `Get`, `Set`, and `Truncate`; regions double from `4,096` records up to `1 GiB`.
   - `Index` — open-addressing hash table (`hash uint64` -> `ord uint64`, 16 B slots) grown in-place across fresh zeroed regions without staging on the Go heap.
   - `Scratch` — unmapped, unlinked file supporting `ReadAt`, `WriteAt`, `Truncate`, and `Close` (Darwin truncates to 0 on final close if written to discard dirty pages).
+
+## Bounded Scratch Leasing (`scratchlease`)
+
+Package `github.com/thesyncim/vibemem/scratchlease` provides zero-`unsafe`, bounded idle pools where a checked-out buffer always belongs to a single caller:
+
+- **`Pool[T]`**: 8 lock-free `atomic.Pointer[T]` slots spaced at 128-byte stride (`[120]byte` padding) to avoid false sharing on Apple Silicon and x86 prefetcher pairs.
+- **`Elastic[T]`**: mutex-protected LIFO stack caching up to 64 idle buffers — 8 inline slots plus a lazily allocated `[56]*T` overflow block on the ninth idle return.
+- **`WithFirst[T]`**: pairs one inline `T` buffer (acquired via CAS) with an `Elastic[T]` spare stack. `Release` zeroes the buffer and records nil or duplicate inline releases under `memlife.TagScratchLease`.
+
+## Anonymous Metadata Blocks (`storemem`)
+
+Package `github.com/thesyncim/vibemem/storemem` owns fixed-size, pointer-free byte blocks (`Block`):
+
+- On Unix (`darwin`, `dragonfly`, `freebsd`, `linux`, `netbsd`, `openbsd`), `Allocate` maps anonymous memory via `syscall.Mmap` and updates `memlife.TagStoreMem` only after `Mmap`/`Munmap` succeeds so `MappedBytes()` stays exact on every error path.
+- On other platforms, `Allocate` falls back to a Go `[]byte` slice with identical `Block` semantics and `OutsideHeap() == false`.
+- When `memlife.DebugTrackingEnabled()` is true, off-heap blocks record creation and free stacks under `memlife.TagStoreMem`.
+
+## Immutable Slab Arenas and Generational Pools (`arena`)
+
+Package `github.com/thesyncim/vibemem/arena` provides two zero-`unsafe`, single-owner reusable allocators:
+
+- **`ByteSlabArena`**: geometric bump allocator (`4 KiB` to `256 KiB` standard slabs, dedicated exact-sized slabs above `256 KiB`) where previously filled slabs never move or reallocate, preventing earlier subslices from pinning abandoned arrays. Callers with deterministic `Release()` can call `EnableOffHeap(pool, tier)` to lease max-sized slabs from a `memlife.TieredSlab` tier with clean Go-heap fallback.
+- **`GenPool[T]`**: recycles superseded slice generations across fill/reset cycles using separate `free` and `retired` lists bounded by the high-water `peak` count. Chunks smaller than `installedCap` are cleared and dropped during `Recycle` so GC can reclaim early growth rungs; `ChunkCap` computes overflow-safe geometric growth clamped to `[minCap, maxCap]`.
