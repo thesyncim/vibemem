@@ -157,9 +157,9 @@ func (c *Cache) SealDirty(index int, key Key, dirtyGeneration uint64, payloadLen
 }
 
 // AdmitBufferedDirty copies src into a newly reserved dirty frame marked
-// buffered-owned and write-pinned so subsequent in-place edits via
-// ReplaceLeasedDirty / ReplaceLeasedCanonicalDirty may mutate it until
-// ReleaseWritePin or MarkUnreachable clears ownership.
+// buffered-owned so subsequent in-place edits via ReplaceLeasedDirty /
+// ReplaceLeasedCanonicalDirty may mutate it until retired via MarkUnreachable
+// or released via ReleaseWritePin.
 func (c *Cache) AdmitBufferedDirty(key Key, src []byte, dirtyGeneration uint64) error {
 	return c.AdmitDirty(key, src, dirtyGeneration, true)
 }
@@ -177,8 +177,9 @@ func (c *Cache) AdmitDirtyTrusted(key Key, src []byte, dirtyGeneration uint64, p
 
 // AdmitDirty copies src into a newly reserved dirty frame (or updates an
 // existing frame if identical bytes already exist) and publishes it as ready.
-// When bufferedOwned is true, the frame stays write-pinned for in-place edits
-// until cleared by ReleaseWritePin or MarkUnreachable.
+// When bufferedOwned is true, the frame is marked buffered-owned for in-place
+// edits without setting frameFlagWritePinned, so MarkUnreachable can reclaim
+// it immediately once unpinned.
 func (c *Cache) AdmitDirty(key Key, src []byte, dirtyGeneration uint64, bufferedOwned bool) error {
 	if err := c.validateKey(key); err != nil || dirtyGeneration == 0 || dirtyGeneration < key.Generation ||
 		len(src) < int(key.Length) {
@@ -221,7 +222,7 @@ func (c *Cache) admitDirtyValidated(
 					frame.dirty = dirtyGeneration
 				}
 				if bufferedOwned {
-					frame.flags.Or(frameFlagWritePinned | frameFlagBufferedOwned)
+					frame.flags.Or(frameFlagBufferedOwned)
 				}
 				frame.referenced.Store(true)
 				return nil
@@ -235,7 +236,7 @@ func (c *Cache) admitDirtyValidated(
 	copy(c.extentBytes(index, key.Length), page)
 	frame.payloadLength = uint32(payloadLen)
 	if bufferedOwned {
-		frame.flags.Or(frameFlagWritePinned | frameFlagBufferedOwned)
+		frame.flags.Or(frameFlagBufferedOwned)
 	}
 	c.setFrameDirtyLocked(index, frame, dirtyGeneration)
 	frame.referenced.Store(true)

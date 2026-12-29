@@ -275,14 +275,10 @@ func TestCacheDirtyZonesInPlaceCanonicalAndReclaim(t *testing.T) {
 	}
 	l.Release()
 
-	// MarkUnreachable dooms write-pinned unfenced page; ReleaseWritePin retires it.
+	// MarkUnreachable immediately reclaims an unpinned buffered-owned unfenced page.
 	c.MarkUnreachable([]Key{k2})
-	if p := c.DirtyPlacement(); p.UnfencedExtents != 1 {
-		t.Fatalf("write-pinned unfenced should stay until unpinned: %+v", p)
-	}
-	c.ReleaseWritePin(k2)
 	if p := c.DirtyPlacement(); p.UnfencedExtents != 0 {
-		t.Fatalf("unfenced not retired after ReleaseWritePin: %+v", p)
+		t.Fatalf("unpinned buffered-owned unfenced page not retired by MarkUnreachable: %+v", p)
 	}
 
 	// Canonical swap + restore on clean frame.

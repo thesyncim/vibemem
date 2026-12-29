@@ -139,13 +139,7 @@ func TestFrameWriteLockAndArenaAccessors(t *testing.T) {
 	if locked, err := cache.LockFrameWrite(idx, key.Offset+4096, key.Length, key.Kind, false, nil); locked || err != nil {
 		t.Fatalf("LockFrameWrite(wrong offset) = (%v, %v), want (false, nil)", locked, err)
 	}
-	// Mark buffered-owned + dirty via in-place edit so needsReseal is set.
-	page := make([]byte, 4096)
-	copy(page[:4], "wxyz")
-	cache.ReleaseDirty(idx, key, 3)
-	if err := cache.AdmitBufferedDirty(key, page, 4); err != nil {
-		t.Fatal(err)
-	}
+	// Edit the write-pinned reserved frame in place so needsReseal is set.
 	lease, err := cache.Acquire(key)
 	if err != nil {
 		t.Fatal(err)
@@ -187,5 +181,36 @@ func TestFrameWriteLockAndArenaAccessors(t *testing.T) {
 	cache.UnlockFrameWrite(idx)
 	if cache.NeedsReseal(key) {
 		t.Fatal("NeedsReseal still set after successful reseal")
+	}
+}
+
+func TestMarkUnreachableReclaimsBufferedDirty(t *testing.T) {
+	cache, err := New(nil, Options{
+		PageSize:      4096,
+		ResidentBytes: 4 * 4096,
+		TrailerSize:   8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cache.CloseDiscard() }()
+
+	key := Key{Offset: 0, LogicalID: 11, Generation: 1, Length: 4096, Kind: 1}
+	page := make([]byte, 4096)
+	copy(page[:4], "buff")
+	if err := cache.AdmitBufferedDirty(key, page, UnfencedDirtyGeneration); err != nil {
+		t.Fatalf("AdmitBufferedDirty: %v", err)
+	}
+	if dirty := cache.DirtyReservedBytes(); dirty != 4096 {
+		t.Fatalf("DirtyReservedBytes before MarkUnreachable = %d, want 4096", dirty)
+	}
+
+	// MarkUnreachable must immediately reclaim an unpinned buffered-owned frame.
+	cache.MarkUnreachable([]Key{key})
+	if dirty := cache.DirtyReservedBytes(); dirty != 0 {
+		t.Fatalf("DirtyReservedBytes after MarkUnreachable = %d, want 0", dirty)
+	}
+	if got := cache.Stats().ReadyFrames; got != 0 {
+		t.Fatalf("ReadyFrames after MarkUnreachable = %d, want 0", got)
 	}
 }
