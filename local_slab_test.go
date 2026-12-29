@@ -116,3 +116,39 @@ func BenchmarkLocalWorker(b *testing.B) {
 		}
 	})
 }
+
+func TestLocalSlabReissue(t *testing.T) {
+	var s LocalSlab
+	if err := s.Init(128, 2); err != nil {
+		t.Fatal(err)
+	}
+	h, p, _ := s.Alloc()
+	other, q, _ := s.Alloc()
+	q[0] = 27
+	addr := &p[0]
+	if n := testing.AllocsPerRun(100, func() {
+		old := h
+		var ok bool
+		h, p, ok = s.Reissue(old)
+		if !ok || h == old || &p[0] != addr || s.LiveSlots() != 2 || q[0] != 27 {
+			panic("slot changed")
+		}
+		if _, _, ok := s.Reissue(old); ok {
+			panic("stale handle")
+		}
+	}); n != 0 {
+		t.Fatal(n)
+	}
+	if s.Free(h) != nil || s.Free(other) != nil {
+		t.Fatal("release failed")
+	}
+	if _, _, ok := s.Reissue(h); ok {
+		t.Fatal("returned freed slot")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := s.Reissue(h); ok {
+		t.Fatal("returned closed slot")
+	}
+}

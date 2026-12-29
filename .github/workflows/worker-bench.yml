@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'worker*.go'
+      - 'batch_slab*.go'
+      - 'local_slab*.go'
       - '.github/workflows/worker-bench.yml'
   workflow_dispatch:
     inputs:
@@ -17,7 +19,11 @@ permissions:
 
 jobs:
   compare:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
@@ -61,7 +67,9 @@ jobs:
               raise SystemExit("VM did not become idle")
 
           print('CPUs in affinity mask:', len(os.sched_getaffinity(0)))
-          cases = '^Benchmark(SessionChurn|WorkerSessionChurn|WorkerReturn|WorkerLocal|WorkerHandoff|WorkerCompletion)$'
+          if len(os.sched_getaffinity(0)) < 4:
+              raise SystemExit('Need at least four vCPUs')
+          cases = '^Benchmark(SessionChurn|WorkerSessionChurn|BatchSessionChurn|FixedSessionChurn|WorkerReturn|WorkerLocal|WorkerHandoff|WorkerCompletion)$'
           results = collections.defaultdict(list)
           for pair in range(8):
               for rev in (('base','head') if pair%2 == 0 else ('head','base')):

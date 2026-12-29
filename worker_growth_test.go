@@ -278,7 +278,7 @@ func TestWorkerBlockArithmetic(t *testing.T) {
 					if block != i/b.blockSlots || b.blockBase+block != next || next >= workerBlocks {
 						t.Fatal(i, block, b)
 					}
-					if b.start(i, block) != b.skew(block)+int(i-first)*b.stride {
+					if int(i)*b.stride+b.blockBias(block) != b.skew(block)+int(i-first)*b.stride {
 						t.Fatal("offset", i, b)
 					}
 				}

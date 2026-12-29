@@ -211,11 +211,19 @@ bounds, live size and generation before exposing a capacity-clipped view.
 The owner updates counters directly. No TLS lookup, thread pinning, background
 goroutine or queue polling is required to allocate or free locally.
 
-The Worker holds a fixed directory of 64 byte slices. Fixed storage uses
+The Worker holds a fixed directory of 64 slices with signed displacements. Fixed storage uses
 one slice per class. In on-demand mode the layout allows one partial block
 per class and divides the remaining directory entries in proportion to
 configured bytes. The target block size has a 64 KiB floor. A precomputed
-reciprocal maps a 20-bit slot index to a block without division. For classes
+reciprocal maps a 20-bit slot index to a block on first issue. The directory
+index then travels in bits 21–26 of the live metadata and free-list head.
+The public handle keeps all 32 generation bits. Reuse computes the payload
+offset from the slot index, stride and a displacement in the directory.
+The index stays valid across unmapping and regrowth because block boundaries
+are fixed for the worker lifetime. This adds one integer per directory entry
+and keeps the normal per-slot metadata at eight bytes.
+
+For classes
 of 4 KiB and above, slot starts are staggered by 128 bytes across consecutive
 slots, including across block boundaries, to spread header and tail accesses
 across cache sets. These gaps are outside the slices returned to callers.

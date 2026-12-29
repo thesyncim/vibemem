@@ -130,3 +130,85 @@ func BenchmarkWorkerCompletion(b *testing.B) {
 		})
 	}
 }
+
+func TestWorkerReissueAfterCompletion(t *testing.T) {
+	type job struct {
+		h WorkerHandle
+		p []byte
+	}
+	var w Worker
+	if err := w.InitFixed(workerConfig(4096, 1)); err != nil {
+		t.Fatal(err)
+	}
+	h, p, err := w.Alloc(4095)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := make(chan job)
+	completed := make(chan WorkerHandle)
+	go func() {
+		defer close(completed)
+		for j := range work {
+			j.p[len(j.p)-1] = j.p[0] ^ 0xff
+			completed <- j.h
+		}
+	}()
+	for i := range 256 {
+		p[0] = byte(i)
+		work <- job{h, p}
+		old := <-completed
+		if old != h || p[len(p)-1] != byte(i)^0xff {
+			t.Fatal("completion order", i)
+		}
+		h, p, err = w.Reissue(old)
+		if err != nil || h == old || len(p) != 4095 || cap(p) != 4095 {
+			t.Fatal(i, h, err)
+		}
+		if w.Free(old) != ErrDoubleFree {
+			t.Fatal("stale handle accepted")
+		}
+	}
+	close(work)
+	if _, ok := <-completed; ok {
+		t.Fatal("extra completion")
+	}
+	if err := w.Free(h); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkerRouteSurvivesTrimming(t *testing.T) {
+	var w Worker
+	c := workerConfig(MaxSizeClassBytes, 4)
+	c.ID = 255
+	c.Slots[0] = 1
+	if err := w.Init(c); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	var handles [4]WorkerHandle
+	for round := range 3 {
+		for i := range handles {
+			h, p, err := w.Alloc(MaxSizeClassBytes)
+			if err != nil || len(p) != MaxSizeClassBytes || h.Owner() != c.ID || uint32(h)>>20&15 != NumSizeClasses-1 {
+				t.Fatal(round, i, h, err)
+			}
+			handles[i] = h
+			p[0], p[len(p)-1] = byte(i), byte(round)
+		}
+		for i, h := range handles {
+			if p, ok := w.Bytes(h); !ok || p[0] != byte(i) || p[len(p)-1] != byte(round) {
+				t.Fatal("wrong mapping", round, i)
+			}
+			if err := w.Free(h); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := w.Trim(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

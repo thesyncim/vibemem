@@ -131,3 +131,18 @@ func (s *LocalSlab) Close() error {
 	s.live = 0
 	return nil
 }
+
+// Reissue starts a fresh lifetime at the same address once the owner has
+// recovered exclusive access. It invalidates h and all previous views.
+// Like Free followed by Alloc, it does not promise zero-filled storage.
+func (s *LocalSlab) Reissue(h SlabHandle) (SlabHandle, []byte, bool) {
+	i, g := splitSlabHandle(h)
+	if s == nil || s.data == nil || !s.valid(i, g) {
+		return 0, nil, false
+	}
+	p := s.view(i)
+	poisonFill(p)
+	g = max(1, g+1)
+	binary.LittleEndian.PutUint32(s.meta(i), g)
+	return makeSlabHandle(i, g), p, true
+}

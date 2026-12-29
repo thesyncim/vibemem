@@ -205,8 +205,8 @@ func (b *workerClass) skew(block uint32) int {
 	return int((block*b.blockSlots)&b.colorMask) * 128
 }
 
-func (b *workerClass) start(i, block uint32) int {
-	return int(i-block*b.blockSlots)*b.stride + b.skew(block)
+func (b *workerClass) blockBias(block uint32) int {
+	return b.skew(block) - int(block*b.blockSlots)*b.stride
 }
 
 // InitRegion partitions caller storage into disjoint payload and metadata
@@ -272,7 +272,7 @@ func (w *Worker) mapBlock(class int, block uint32) ([]byte, error) {
 	n := min(b.blockSlots, b.limit-block*b.blockSlots)
 	data, err := mmapAlloc(int(n)*b.stride + b.skew(block))
 	if err == nil {
-		w.blocks[b.blockBase+block] = workerBlock{data, b.skew(block) - int(block*b.blockSlots)*b.stride}
+		w.blocks[b.blockBase+block] = workerBlock{data: data, bias: b.blockBias(block)}
 	}
 	return data, err
 }

@@ -422,3 +422,42 @@ repeat. Compare Stats before and after Trim to measure address space returned.
 Measure RSS separately. Trim leaves borrowed and heap storage alone. Schedule
 it outside latency-sensitive loops. Worker honors poison on free and provides
 no guard pages or redzones.
+
+### Reusing a completed job
+
+If a consumer already sends the job back over a synchronized channel, its
+completion can transfer ownership of the buffer back to the Worker. Once
+the owner has received the completed job and all previous accesses have
+ended, it can call `next, buf, err := w.Reissue(job.Handle)` to start another
+lifetime in the same slot. The request size and stream stay fixed. On success
+the old handle and views expire, the generation advances, and Stats records
+one free and one allocation. Free the last handle before closing the Worker.
+
+Choose exactly one transfer mechanism per lifetime. A handle sent through
+ReturnQueue must be drained and cannot also be reissued on a completion
+message. A stale completion returns ErrStaleHandle without ending a newer
+lifetime. No generation check can stop a consumer from writing through a
+slice it kept after transferring ownership.
+
+`LocalSlab.Reissue(h)` provides the equivalent operation for a fixed-size
+pool. It returns `(next SlabHandle, buf []byte, ok bool)`. A stale handle
+returns false. Both reissue methods start new generations at the original
+address and apply the configured free poison. Neither clears old data in a
+normal build. Clip the returned slice before handing out a shorter view.
+
+## BatchSlab
+
+Use one zero-value slab per owner when a scratch batch always begins together
+but completes in arbitrary order. `Init(size, count)` reserves a single
+mapping on Unix for 1–64 buffers of exactly `size` bytes. Page-sized slots
+are staggered by 128 bytes. Count the full `CapBytes()` against the budget
+even between batches. Non-Unix systems use a heap slice.
+
+Call `id, err := slab.Begin()` once per group. Obtain each view with
+`slab.Bytes(id, index)`. After the consumer has finished all access and
+transferred ownership back, the owner calls `slab.Release(id, index)`.
+Only the owner may invoke slab methods. An index is reusable in the next
+batch after all slots have been released. `Begin` returns ErrBatchBusy while
+any are live, and Close refuses leaks. A BatchID is local to one slab and
+wraps after 2^64−1 batches. Views may contain data from a previous batch.
+Use Worker if requests arrive independently or sizes vary across buffers.
