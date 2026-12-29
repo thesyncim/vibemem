@@ -11,7 +11,7 @@ on:
     inputs:
       baseline:
         description: Git revision for the comparison
-        default: v0.3.5
+        default: v0.4.1
         required: true
 
 permissions:
@@ -33,7 +33,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Build both revisions before sampling
+      - name: Build all revisions before sampling
         env:
           BASELINE: ${{ github.event.pull_request.base.sha || inputs.baseline }}
         run: |
@@ -42,8 +42,11 @@ jobs:
           go version
           git log -1 --oneline
           go test -c -o "$RUNNER_TEMP/head.test" .
-          # Install identical footprint instrumentation. Timing cases stay untouched.
-          cp worker_size_test.go worker_footprint_test.go "$RUNNER_TEMP/base/"
+          # v0.3.5 predates the two reported Arm regressions. The handoff
+          # and completion benchmarks are identical in all three trees.
+          git worktree add --detach "$RUNNER_TEMP/legacy" v0.3.5
+          cd "$RUNNER_TEMP/legacy"
+          go test -c -o "$RUNNER_TEMP/legacy.test" .
           cd "$RUNNER_TEMP/base"
           go test -c -o "$RUNNER_TEMP/base.test" .
       - name: Compare on the same VM
@@ -95,7 +98,12 @@ jobs:
           # sample separate from the main sweep for both architectures.
           focus = '^BenchmarkWorkerHandoff$/^count=1$/^batched=true$|^BenchmarkWorkerCompletion$/^count=32$'
           for pair in range(8):
-              for rev in (('head','base') if pair%2 == 0 else ('base','head')):
+              # Reverse the order on alternate runs and rotate the middle
+              # position to avoid giving one revision all the warm starts.
+              order = ('head','legacy','base')
+              offset = (pair // 2) % 3
+              order = order[offset:] + order[:offset]
+              for rev in (order if pair%2 == 0 else reversed(order)):
                   print(f'focus={pair+1} {rev} idle={idle():.1%}')
                   subprocess.run(['./'+rev+'.test','-test.run=^$','-test.cpu=4',
                                   '-test.benchtime=1s','-test.benchmem','-test.bench='+focus], check=True)

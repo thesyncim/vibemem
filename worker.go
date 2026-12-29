@@ -95,13 +95,17 @@ type Worker struct {
 	queue         *ReturnQueue
 	id            uint8
 	owned, closed bool
-	shift         uint // log2 metadata stride, zero until bound or once closed
+	shift         uint8 // log2 metadata stride, zero until bound or once closed
 	epoch         uint32
-	liveBytes     int
-	allocs, frees uint64
-	scores        [256]uint8
-	classes       [16]workerClass // class 15 is a zero-capacity sentinel
-	blocks        [workerBlocks]workerBlock
+	// Single-class, non-adaptive workers have no directory lookup
+	// on completion. A zero limit selects the general layout.
+	singlePrefix, singleLimit uint32
+	live                      uint32 // bounded by NumSizeClasses * workerSlots
+	liveBytes                 int
+	allocs                    uint64
+	scores                    [256]uint8
+	classes                   [16]workerClass // class 15 is a zero-capacity sentinel
+	blocks                    [workerBlocks]workerBlock
 }
 
 // Init creates a worker with separate payload and metadata mappings on Unix.
@@ -256,6 +260,9 @@ func (w *Worker) bind(c WorkerConfig, buf, meta []byte, owned bool) error {
 		if b.limit == 0 {
 			continue
 		}
+		if !c.Adaptive && w.classes[NumSizeClasses].blockBase == 1 {
+			w.singlePrefix, w.singleLimit = b.prefix, b.limit
+		}
 		end := b.base + int(b.limit)*b.stride
 		w.blocks[b.blockBase].data = buf[b.base:end:end]
 	}
@@ -295,7 +302,7 @@ func (w *Worker) mapBlock(class int, block uint32) ([]byte, error) {
 
 // For validated requests, round up to a power of two and map 1..64 to
 // class zero. The low nibble always indexes the 16-entry class directory.
-func workerClassIndex(size int) int { return (bits.Len32(uint32(size-1)|63) - 6) & 15 }
+func workerClassIndex(size int) int { return bits.Len32(uint32(size-1)>>6) & 15 }
 
 // Alloc requests a clipped buffer on the default stream. Class exhaustion
 // returns ErrWorkerFull. With Init a cold block can return a mapping error
@@ -338,13 +345,14 @@ func (w *Worker) AllocFor(stream uint8, size int) (WorkerHandle, []byte, error) 
 		}
 		data, base = entry.data, entry.bias
 	}
-	off := int(b.meta) + i*8
+	off := int(b.meta + uint32(i)*8)
 	slot := w.meta[off : off+8]
 	b.lanes[0] = binary.LittleEndian.Uint64(slot)
 	binary.LittleEndian.PutUint64(slot, head&^workerSizeMask|workerLive|uint64(size))
 	start := i*b.stride + base
 	end := start + size
 	w.allocs++
+	w.live++
 	w.liveBytes += size
 	return WorkerHandle(head&^workerRouteMask | uint64(b.prefix)), data[start:end:end], nil
 }
@@ -386,6 +394,7 @@ func (w *Worker) allocAdaptive(stream uint8, size int) (WorkerHandle, []byte, er
 	start := i*b.stride + entry.bias
 	end := start + size
 	w.allocs++
+	w.live++
 	w.liveBytes += size
 	return WorkerHandle(head&^workerRouteMask | uint64(b.prefix)), entry.data[start:end:end], nil
 }
@@ -406,7 +415,8 @@ func (w *Worker) slot(h WorkerHandle) (*workerClass, []byte) {
 // Compare all 32 generation bits together with the live bit. Free links
 // carry a valid generation for another slot, but never have the live bit.
 func workerMatches(word uint64, h WorkerHandle) bool {
-	return (word^(uint64(h)&workerGenMask))>>31 == 1
+	// Bit 31 of a handle belongs to the owner, not to the generation.
+	return (word^(uint64(h)&^workerLive))>>31 == 1
 }
 
 func liveSlot(slot []byte, h WorkerHandle) uint32 {
@@ -443,11 +453,12 @@ func (w *Worker) Free(h WorkerHandle) error {
 		return w.freeAdaptive(h)
 	}
 	b := &w.classes[uint64(h)>>20&15]
-	i := uint32(h) - b.prefix
-	if i >= b.limit {
+	// Compute the metadata address independently of the prefix check.
+	i := uint32(h) & (workerSlots - 1)
+	if uint32(h)-b.prefix >= b.limit {
 		return ErrDoubleFree
 	}
-	off := int(b.meta) + int(i)*8
+	off := int(b.meta + i*8)
 	slot := w.meta[off : off+8]
 	word := binary.LittleEndian.Uint64(slot)
 	if !workerMatches(word, h) {
@@ -459,7 +470,7 @@ func (w *Worker) Free(h WorkerHandle) error {
 	binary.LittleEndian.PutUint64(slot, b.lanes[0])
 	b.lanes[0] = nextWorkerGeneration(h) | word&workerRouteMask | uint64(i)
 	w.liveBytes -= int(word & workerSizeMask)
-	w.frees++
+	w.live--
 	return nil
 }
 
@@ -485,7 +496,7 @@ func (w *Worker) freeAdaptive(h WorkerHandle) error {
 	binary.LittleEndian.PutUint64(slot, b.lanes[lane])
 	b.lanes[lane] = nextWorkerGeneration(h) | word&workerRouteMask | uint64(i)
 	w.liveBytes -= int(word & workerSizeMask)
-	w.frees++
+	w.live--
 	return nil
 }
 
@@ -525,6 +536,31 @@ func (w *Worker) Reissue(h WorkerHandle) (WorkerHandle, []byte, error) {
 	if w == nil || w.shift == 0 {
 		return 0, nil, ErrClosed
 	}
+	if w.singleLimit != 0 {
+		i := uint32(h) - w.singlePrefix
+		if i >= w.singleLimit {
+			return 0, nil, ErrStaleHandle
+		}
+		off := int(i) * 8
+		slot := w.meta[off : off+8]
+		word := binary.LittleEndian.Uint64(slot)
+		if !workerMatches(word, h) {
+			return 0, nil, ErrStaleHandle
+		}
+		if PoisonEnabled {
+			w.poison(h, &w.classes[uint64(h)>>20&15], uint32(word)&^workerLive)
+		}
+		gen := nextWorkerGeneration(h)
+		binary.LittleEndian.PutUint64(slot, gen|uint64(uint32(word)))
+		w.allocs++
+		start := int(i) << (6 + (uint32(h) >> 20 & 15))
+		end := start + int(word&workerSizeMask)
+		return WorkerHandle(gen | uint64(uint32(h))), w.payload[start:end:end], nil
+	}
+	return w.reissueMixed(h)
+}
+
+func (w *Worker) reissueMixed(h WorkerHandle) (WorkerHandle, []byte, error) {
 	b := &w.classes[uint64(h)>>20&15]
 	i := uint32(h) - b.prefix
 	if i >= b.limit {
@@ -549,7 +585,6 @@ func (w *Worker) Reissue(h WorkerHandle) (WorkerHandle, []byte, error) {
 	// the high four bytes can stall a subsequent eight-byte read.
 	binary.LittleEndian.PutUint64(slot, gen|uint64(uint32(word)))
 	w.allocs++
-	w.frees++
 	entry := &w.blocks[info>>workerSizeBits]
 	start := int(i)*b.stride + entry.bias
 	end := start + int(info&workerSizeMask)
@@ -577,7 +612,9 @@ func (w *Worker) Stats() WorkerStats {
 			p += cap(block.data)
 		}
 	}
-	return WorkerStats{int(w.allocs - w.frees), w.liveBytes, p, cap(w.meta), w.allocs, w.frees}
+	// Reissue increments both totals, leaving the live count unchanged.
+	// Unsigned subtraction also preserves the totals across counter wrap.
+	return WorkerStats{int(w.live), w.liveBytes, p, cap(w.meta), w.allocs, w.allocs - uint64(w.live)}
 }
 
 // Close refuses to unmap outstanding views. Drain remote returns first.
@@ -587,7 +624,7 @@ func (w *Worker) Close() error {
 		return nil
 	}
 	if !w.closed {
-		if w.allocs != w.frees {
+		if w.live != 0 {
 			return ErrLeakDetected
 		}
 		if w.queue != nil && !w.queue.shutdown() {

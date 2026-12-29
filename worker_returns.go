@@ -46,6 +46,11 @@ func (q *ReturnQueue) SubmitOne(h WorkerHandle) error {
 	if q == nil {
 		return ErrClosed
 	}
+	return q.submitHandle(h)
+}
+
+// submitHandle handles both SubmitOne and single-element batches.
+func (q *ReturnQueue) submitHandle(h WorkerHandle) error {
 	state := q.state.Load()
 	upper := q.upper.Load()
 	if upper == 0 || state == queueClosed {
@@ -57,20 +62,19 @@ func (q *ReturnQueue) SubmitOne(h WorkerHandle) error {
 	// Keep the generation in place. Move the class and slot into bits 8..31.
 	msg := uint64(h)&workerGenMask | uint64(uint32(h)<<8) | inlineBit
 	for {
+		free := ^state & reservedMask
+		if free == 0 {
+			return ErrReturnsFull
+		}
+		claim := free & -free
 		if state&inlineBit == 0 {
-			if q.state.CompareAndSwap(state, state|msg) {
-				return nil
-			}
-		} else {
-			free := ^state & reservedMask
-			if free == 0 {
-				return ErrReturnsFull
-			}
-			claim := free & -free
-			if q.state.CompareAndSwap(state, state|claim) {
+			claim = msg
+		}
+		if q.state.CompareAndSwap(state, state|claim) {
+			if state&inlineBit != 0 {
 				q.ready[bits.TrailingZeros64(claim)].Store(uint64(h))
-				return nil
 			}
+			return nil
 		}
 		state = q.state.Load()
 		if state == queueClosed {
@@ -88,7 +92,7 @@ func (q *ReturnQueue) Submit(handles []WorkerHandle) error {
 		return ErrClosed
 	}
 	if len(handles) == 1 {
-		return q.SubmitOne(handles[0])
+		return q.submitHandle(handles[0])
 	}
 	if len(handles) == 0 || len(handles) > ReturnBatchSize {
 		return ErrInvalidSize
