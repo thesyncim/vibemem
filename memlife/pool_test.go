@@ -38,6 +38,17 @@ func TestPoolReuseNilAndDrop(t *testing.T) {
 	v.data = append(v.data, "hello"...)
 	p.Put(v)
 
+	if bufpoison.Enabled {
+		// Verify poisoning on the returned buffer directly (before a GC cycle
+		// can evict the entry from sync.Pool).
+		raw := v.data[:cap(v.data)]
+		for i, b := range raw {
+			if b != bufpoison.Pattern {
+				t.Fatalf("byte %d = 0x%02x, want poison 0x%02x", i, b, bufpoison.Pattern)
+			}
+		}
+	}
+
 	v2 := p.Get()
 	if len(v2.data) != 0 || cap(v2.data) != 64 {
 		t.Fatalf("data = len %d cap %d, want len 0 cap 64", len(v2.data), cap(v2.data))
@@ -45,11 +56,11 @@ func TestPoolReuseNilAndDrop(t *testing.T) {
 	if len(v2.refs) != 0 {
 		t.Fatalf("refs len = %d, want 0", len(v2.refs))
 	}
-	if bufpoison.Enabled {
+	if bufpoison.Enabled && inits == 1 {
 		raw := v2.data[:cap(v2.data)]
 		for i, b := range raw {
 			if b != bufpoison.Pattern {
-				t.Fatalf("byte %d = 0x%02x, want poison 0x%02x", i, b, bufpoison.Pattern)
+				t.Fatalf("reused byte %d = 0x%02x, want poison 0x%02x", i, b, bufpoison.Pattern)
 			}
 		}
 	}

@@ -36,7 +36,7 @@ jobs:
       - name: test -tags mempoison
         run: go test -tags mempoison -count=1 -v ./...
       - name: fuzz smoke
-        run: go test -fuzz=FuzzAllocator -fuzztime=5s ./...
+        run: go test -fuzz=FuzzAllocator -fuzztime=5s .
 
   cross-build:
     runs-on: ubuntu-latest
