@@ -212,3 +212,56 @@ func TestWorkerRouteSurvivesTrimming(t *testing.T) {
 		}
 	}
 }
+
+// Exercise the same validated handles in both fixed and growing layouts.
+// Switch classes and reuse a nontrivial free list in every iteration.
+func TestWorkerReissueNoHeap(t *testing.T) {
+	for _, fixed := range []bool{false, true} {
+		c := workerConfig(65536, 20)
+		c.Slots[0] = 2
+		c.ID = 255
+		var w Worker
+		init := w.Init
+		if fixed {
+			init = w.InitFixed
+		}
+		if err := init(c); err != nil {
+			t.Fatal(err)
+		}
+		if n := testing.AllocsPerRun(25, func() {
+			var hs [22]WorkerHandle
+			for i := range hs {
+				size := 65536 - i
+				if i < 2 {
+					size = 64 - i
+				}
+				h, p, err := w.AllocFor(1, size)
+				if err != nil || len(p) != size || cap(p) != size {
+					panic("allocation failed")
+				}
+				hs[i] = h
+			}
+			for i, h := range hs {
+				next, p, err := w.Reissue(h)
+				if err != nil || h == next || next.Owner() != 255 {
+					panic("reissue failed")
+				}
+				p[0] = byte(i)
+				hs[i] = next
+			}
+			for j := range hs {
+				i := j * 7 % len(hs)
+				h := hs[i]
+				p, ok := w.Bytes(h)
+				if !ok || p[0] != byte(i) || w.Free(h) != nil {
+					panic("wrong address or generation")
+				}
+			}
+		}); n != 0 {
+			t.Fatalf("fixed=%t: %g allocations", fixed, n)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

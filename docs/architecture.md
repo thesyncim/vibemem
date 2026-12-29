@@ -217,14 +217,16 @@ per class and divides the remaining directory entries in proportion to
 configured bytes. The target block size has a 64 KiB floor. A precomputed
 reciprocal maps a 20-bit slot index to a block on first issue. The directory
 index then travels in bits 21–26 of the live metadata and free-list head.
+Fixed workers without adaptive placement can derive the route from the
+class and use just the slot index and generation in the free-list head.
 The public handle keeps all 32 generation bits. Reuse computes the payload
 offset from the slot index, stride and a displacement in the directory.
 The index stays valid across unmapping and regrowth because block boundaries
 are fixed for the worker lifetime. This adds one integer per directory entry
 and keeps the normal per-slot metadata at eight bytes.
 
-For classes
-of 4 KiB and above, slot starts are staggered by 128 bytes across consecutive
+In growing workers, classes of 4 KiB and above stagger slot starts by
+128 bytes across consecutive
 slots, including across block boundaries, to spread header and tail accesses
 across cache sets. These gaps are outside the slices returned to callers.
 
@@ -237,7 +239,9 @@ can leave mixed pages and add bookkeeping cost.
 The remote queue reserves eight lanes in the low byte of a single atomic
 word. One lane can publish a complete handle in the other 56 bits because
 the owner ID is fixed. A single compare-and-swap transfers ownership there.
-Other producers reserve a lane, copy their handles and publish an atomic
-count. The owner skips unpublished lanes, resets counts after consumption,
-then clears only the consumed reservations. Shutdown can change the state
-to closed only while the whole word is empty.
+Other producers reserve a lane and publish an atomic word beside the mask.
+A nonzero generation identifies a single handle. A small positive value
+identifies the length of a copied batch. Single returns leave the batch
+arrays untouched. The owner skips unpublished lanes, resets published
+words after consumption and clears only the consumed reservations. Shutdown
+can change the state to closed only while the whole word is empty.

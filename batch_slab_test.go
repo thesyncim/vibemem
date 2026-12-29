@@ -209,6 +209,17 @@ func BenchmarkBatchSessionChurn(b *testing.B) {
 // generations, burst sizes and release order as BenchmarkBatchSessionChurn.
 // This trades a larger reservation for in-place replacement.
 func BenchmarkFixedSessionChurn(b *testing.B) {
+	benchmarkSlabSessions(b, false)
+}
+
+// BenchmarkSplitSessionChurn budgets 32 large buffers for 128 persistent
+// positions. Requests in different tiers get a fresh slot in the destination
+// before releasing the old one. A full tier must fail the benchmark.
+func BenchmarkSplitSessionChurn(b *testing.B) {
+	benchmarkSlabSessions(b, true)
+}
+
+func benchmarkSlabSessions(b *testing.B, split bool) {
 	if MemguardEnabled() || PoisonEnabled {
 		b.Skip("normal build only")
 	}
@@ -219,9 +230,19 @@ func BenchmarkFixedSessionChurn(b *testing.B) {
 		next := func() uint32 { rng = rng*1664525 + 1013904223; return rng >> 8 }
 		sizes := [...]int{80, 256, 1500, 4096, 4097, 16384, 16385, 65536}
 		var live [128]SlabHandle
-		var persistent LocalSlab
+		var persistent, large LocalSlab
+		var tier [128]bool
+		width := 65536 + 128
+		if split {
+			width = 16384 + 128
+			if err := large.Init(65536+128, 32); err != nil {
+				b.Error(err)
+				return
+			}
+			defer large.Close()
+		}
 		var burst BatchSlab
-		if err := persistent.Init(65536+128, len(live)); err != nil {
+		if err := persistent.Init(width, len(live)); err != nil {
 			b.Error(err)
 			return
 		}
@@ -231,7 +252,7 @@ func BenchmarkFixedSessionChurn(b *testing.B) {
 			return
 		}
 		defer burst.Close()
-		reserved.Add(int64(persistent.CapBytes() + burst.CapBytes()))
+		reserved.Add(int64(persistent.CapBytes() + burst.CapBytes() + large.CapBytes()))
 		for i := range live {
 			h, p, ok := persistent.Alloc()
 			if !ok {
@@ -245,7 +266,32 @@ func BenchmarkFixedSessionChurn(b *testing.B) {
 			for range 32 {
 				i := next() % 128
 				size := sizes[next()%8]
-				h, p, ok := persistent.Reissue(live[i])
+				dst := &persistent
+				nextLarge := size > width
+				if nextLarge {
+					dst = &large
+				}
+				var h SlabHandle
+				var p []byte
+				var ok bool
+				if nextLarge == tier[i] {
+					h, p, ok = dst.Reissue(live[i])
+				} else {
+					h, p, ok = dst.Alloc()
+					if !ok {
+						b.Error("tier capacity")
+						return
+					}
+					src := &persistent
+					if tier[i] {
+						src = &large
+					}
+					if err := src.Free(live[i]); err != nil {
+						b.Error(err)
+						return
+					}
+					tier[i] = nextLarge
+				}
 				if !ok {
 					b.Error("stale session")
 					return
@@ -274,8 +320,12 @@ func BenchmarkFixedSessionChurn(b *testing.B) {
 				}
 			}
 		}
-		for _, h := range live {
-			if err := persistent.Free(h); err != nil {
+		for i, h := range live {
+			src := &persistent
+			if tier[i] {
+				src = &large
+			}
+			if err := src.Free(h); err != nil {
 				b.Error(err)
 			}
 		}

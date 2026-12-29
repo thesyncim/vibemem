@@ -294,6 +294,30 @@ func (w *Worker) AllocFor(stream uint8, size int) (WorkerHandle, []byte, error) 
 	}
 	class := max(0, bits.Len(uint(size-1))-6)
 	b := &w.classes[class]
+	// In a fixed region the class already determines the mapping. Pop
+	// an untagged index so immediate reuse does not depend on loading
+	// the previous allocation's size word.
+	if w.payload != nil && !w.adaptive {
+		head := b.lanes[0]
+		if head == 0 {
+			if b.low == b.limit {
+				return 0, nil, ErrWorkerFull
+			}
+			head = uint64(1)<<32 | uint64(b.low)
+			b.low++
+		}
+		i := int(uint32(head))
+		slot := w.meta[b.meta+i*8:]
+		b.lanes[0] = binary.LittleEndian.Uint64(slot) &^ uint64(freeLink)
+		info := uint64(b.blockBase)<<workerSizeBits | uint64(size)
+		binary.LittleEndian.PutUint64(slot, head&0xffffffff00000000|info)
+		start := b.base + i*b.stride
+		end := start + size
+		w.liveBytes += size
+		w.allocs++
+		h := WorkerHandle(head | uint64(w.id)<<24 | uint64(class)<<20)
+		return h, w.payload[start:end:end], nil
+	}
 	lane := uint8(0)
 	if w.adaptive && w.scores[stream] >= 2 {
 		lane = 1
@@ -397,7 +421,11 @@ func (w *Worker) Free(h WorkerHandle) error {
 	// Each idle word stores the next free head, including its generation.
 	// Keep this chain in metadata so unmapping payload cannot break it.
 	binary.LittleEndian.PutUint64(slot, uint64(freeLink)|b.lanes[lane])
-	b.lanes[lane] = uint64(gen)<<32 | uint64(info&workerRouteMask|i)
+	if w.payload != nil && !w.adaptive {
+		b.lanes[lane] = uint64(gen)<<32 | uint64(i)
+	} else {
+		b.lanes[lane] = uint64(gen)<<32 | uint64(info&workerRouteMask|i)
+	}
 
 	w.liveBytes -= n
 	w.frees++

@@ -176,3 +176,15 @@ The Worker benchmarks workflow alternates the PR base and candidate on the
 same hosted VM. It checks for at least 95% guest CPU idle time in the second
 preceding each process and records the CPU topology. On a four-vCPU runner
 the 16-worker test is oversubscribed.
+
+`BenchmarkSplitSessionChurn` uses the same calls to the random generator
+and the same writes as the fixed variant. It reserves 128 slots of 16 KiB
+plus 128 bytes, and 32 slots of 64 KiB plus 128 bytes per owner. The 16,385
+byte request fits in the smaller tier. A tier change acquires the destination
+before releasing the old slot. The benchmark fails if the budget runs out.
+Applications with more than 32 concurrent large requests per owner need
+backpressure, a different split or an overflow allocator.
+
+`BenchmarkWorkerReturnBurst` measures eight individual publications followed
+by one drain on a single goroutine. It isolates the work when several returns
+are waiting. Use the channel handoff cases for end-to-end remote timings.

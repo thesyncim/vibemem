@@ -42,6 +42,8 @@ jobs:
           go version
           git log -1 --oneline
           go test -c -o "$RUNNER_TEMP/head.test" .
+          # Use the same public-API microbenchmark on both revisions.
+          cp worker_return_burst_test.go "$RUNNER_TEMP/base/"
           cd "$RUNNER_TEMP/base"
           go test -c -o "$RUNNER_TEMP/base.test" .
       - name: Compare on the same VM
@@ -69,13 +71,13 @@ jobs:
           print('CPUs in affinity mask:', len(os.sched_getaffinity(0)))
           if len(os.sched_getaffinity(0)) < 4:
               raise SystemExit('Need at least four vCPUs')
-          cases = '^Benchmark(SessionChurn|WorkerSessionChurn|BatchSessionChurn|FixedSessionChurn|WorkerReturn|WorkerLocal|WorkerHandoff|WorkerCompletion)$'
+          cases = '^Benchmark(SessionChurn|WorkerSessionChurn|BatchSessionChurn|FixedSessionChurn|SplitSessionChurn|WorkerReturn|WorkerReturnBurst|WorkerLocal|WorkerHandoff|WorkerCompletion)$'
           results = collections.defaultdict(list)
           for pair in range(8):
               for rev in (('base','head') if pair%2 == 0 else ('head','base')):
                   print(f'pair={pair+1} {rev} idle={idle():.1%}')
                   out = subprocess.check_output(['./'+rev+'.test','-test.run=^$',
-                        '-test.cpu=4,16','-test.benchtime=300ms','-test.benchmem',
+                        '-test.cpu=1,4,16','-test.benchtime=300ms','-test.benchmem',
                         '-test.bench='+cases], text=True)
                   print(out)
                   for row in out.splitlines():
@@ -84,6 +86,10 @@ jobs:
                       fields = row.split()
                       unit = 'ns/buffer' if 'ns/buffer' in fields else 'ns/op'
                       results[fields[0], unit, rev].append(float(fields[fields.index(unit)-1]))
+          for rev in ('base','head'):
+              print(f'footprint {rev} idle={idle():.1%}')
+              subprocess.run(['./'+rev+'.test','-test.run=^$','-test.cpu=16',
+                              '-test.benchtime=1x','-test.bench=^BenchmarkWorkerFootprint$'], check=True)
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               print('### Median timings\n\n|Benchmark|Unit|Base|Head|\n|---|---|---:|---:|',file=summary)
               for case, unit in sorted({k[:2] for k in results}):
