@@ -325,22 +325,28 @@ func (w *Worker) AllocFor(stream uint8, size int) (WorkerHandle, []byte, error) 
 		b.lanes[0] = head
 	}
 	i := int(head & (workerSlots - 1))
-	route := int(head >> workerSizeBits & (workerBlocks - 1))
-	entry := &w.blocks[route]
-	if entry.data == nil {
-		if _, err := w.mapBlock(class, uint32(route)-b.blockBase); err != nil {
-			return 0, nil, err
+	// Fixed layouts already have a contiguous payload and a class offset.
+	// Only growing workers need to follow the slot into the block directory.
+	data, base := w.payload, b.base
+	if data == nil {
+		route := int(head >> workerSizeBits & (workerBlocks - 1))
+		entry := &w.blocks[route]
+		if entry.data == nil {
+			if _, err := w.mapBlock(class, uint32(route)-b.blockBase); err != nil {
+				return 0, nil, err
+			}
 		}
+		data, base = entry.data, entry.bias
 	}
 	off := int(b.meta) + i*8
 	slot := w.meta[off : off+8]
 	b.lanes[0] = binary.LittleEndian.Uint64(slot)
 	binary.LittleEndian.PutUint64(slot, head&^workerSizeMask|workerLive|uint64(size))
-	start := i*b.stride + entry.bias
+	start := i*b.stride + base
 	end := start + size
 	w.allocs++
 	w.liveBytes += size
-	return WorkerHandle(head&^workerRouteMask | uint64(b.prefix)), entry.data[start:end:end], nil
+	return WorkerHandle(head&^workerRouteMask | uint64(b.prefix)), data[start:end:end], nil
 }
 
 func (w *Worker) allocAdaptive(stream uint8, size int) (WorkerHandle, []byte, error) {
