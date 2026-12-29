@@ -278,3 +278,71 @@ Package import path: `github.com/thesyncim/vibemem/arena`
   - `(*GenPool[T]).Drop()`
   - `(*GenPool[T]).Peak() int`, `FreeCount() int`, `RetiredCount() int`.
 - `func ChunkCap(prev, need, minCap, maxCap int) int` — overflow-safe geometric growth clamped to `[minCap, maxCap]`, then at least `need`.
+
+---
+
+# Package `arenapool`
+
+Package import path: `github.com/thesyncim/vibemem/arenapool`
+
+Isolates `unsafe` strictly to `arenapool/pool_unix.go` (`mincore` resident-page scanning and pointer identity tracking); non-Unix fallback is zero-`unsafe`.
+
+- Constants: `DefaultMinPooledSize = 3 << 20`, `DefaultMaxPooledSingleSize = 128 << 20`, `DefaultMaxPooledBytes = 256 << 20`, `DefaultMaxPooledEntries = 8`.
+- `type Options struct` — `MinPooledSize`, `MaxPooledSingleSize`, `MaxPooledBytes`, `MaxPooledEntries`, `Tag` (defaults to `memlife.TagStoreIOArena`).
+- `type PoolStats struct` — `Count`, `IdleBytes`, `Hits`, `Misses`.
+- `var Default *Pool` — process-wide pool backing package-level helpers (`MappedBytes`, `Allocate`, `Release`, `ReleaseDirectUnmap`, `Reclaim`, `Drain`, `Stats`).
+- `type Pool struct` — safe for concurrent use.
+  - `func NewPool(opts Options) *Pool`
+  - `(*Pool).Allocate(size int) ([]byte, error)` — reuses exact-size pre-faulted anonymous `mmap` arenas in range.
+  - `(*Pool).Release(arena []byte) error` — scrubs only resident pages via `mincore` and returns to bounded FIFO idle pool; detects double releases via `memlife.RecordDoubleFree`.
+  - `(*Pool).ReleaseDirectUnmap(arena []byte) error` — immediate unmap without scrubbing or pooling.
+  - `(*Pool).Drain() error` — unmaps all idle arenas, retaining failed unmaps for retry.
+  - `(*Pool).Stats() PoolStats`
+
+---
+
+# Package `pagecache`
+
+Package import path: `github.com/thesyncim/vibemem/pagecache`
+
+Zero CGO, zero `"unsafe"`. Backed by `arenapool`, `memlife.NewPool`, and a bounded portable prefetch queue.
+
+- Errors: `ErrClosed`, `ErrPinned`, `ErrInvalidRef`, `ErrLeaseClosed`, `ErrCanonicalBusy`, `ErrCanonicalChanged`.
+- Constant: `UnfencedDirtyGeneration = ^uint64(0)`.
+- `type Key struct` — `Offset`, `LogicalID`, `Generation`, `Length`, `Kind`.
+- `type FrameHint struct` — atomic frame-index hint (`Store`, `Load`, `Reset`).
+- `type Options struct` — `PageSize`, `MaxPageSize`, `ResidentBytes`, `DataStart`, `PrefetchQueue`, `ReadConcurrency`, `SingleQuantumKind`, `ValidateKey`, `ValidateLoaded`, `PayloadOffset`, `ArenaPool`.
+- `type Stats struct` — capacity, residency, pin, hit/miss/coalesce, prefetch, eviction, cross-class, and S3-FIFO counters.
+- `type DirtyPlacement struct` — `FreeZones`, `UnfencedExtents`, `UnfencedValuePages`.
+- `type Cache struct` — safe for concurrent use.
+  - `func New(reader io.ReaderAt, opts Options) (*Cache, error)`
+  - `(*Cache).Acquire(key Key) (Lease, error)` / `AcquireHinted(key Key, hint *FrameHint) (Lease, error)` / `ReadInto(key Key, dst []byte) (int, error)`
+  - `(*Cache).Prefetch(keys []Key) (int, error)` — physically ordered, non-overlapping keys.
+  - `(*Cache).ReserveDirty(key Key, dirtyGeneration uint64) (int, []byte, error)` / `SealDirty` / `ReleaseDirty` / `AdmitDirty` / `ReleaseWritePin`
+  - `(*Cache).MarkDurable(generation uint64)` / `MarkUnreachable(keys []Key)` / `DiscardDirty(generation uint64) error`
+  - `(*Cache).DirtyPlacement() DirtyPlacement` / `DirtyWindow() (dirty, capacity uint64)` / `DirtyReservedBytes() uint64` / `DirtyCapacityAvailable() uint64` / `DirtyReservationRefusal(length uint32, generation uint64) error`
+  - `(*Cache).ReplaceLeasedDirty(lease *Lease, key Key, valueOffset uint32, before, after []byte, dirtyGeneration uint64) (uint64, error)`
+  - `(*Cache).ReplaceCanonicalDirty(key Key, before, after []byte, dirtyGeneration uint64) error` / `RestoreCanonicalDirty`
+  - `(*Cache).ReclaimClean(targetBytes int64) int64` / `ActiveBudgetBytes() int64` / `SetActiveBudgetGrower` / `ShrinkActiveBudget` / `GrowActiveBudget`
+  - `(*Cache).Stats() Stats` / `Close() error` / `CloseDiscard() error`
+- `type Lease struct` — single-owner handle (`Key`, `FrameIndex`, `Epoch`, `Payload`, `Page`, `Sidecar`, `SetSidecar`, `Release`, `Close`).
+
+---
+
+# Package `extsort`
+
+Package import path: `github.com/thesyncim/vibemem/extsort`
+
+Zero CGO, zero `"unsafe"`, standard library only.
+
+- Constants: `DefaultFormatVersion = 1`, `DefaultMaxKeyBytes = 512`, `MaxFanIn = 64`.
+- Errors: `ErrInvalidWrite`, `ErrCorruptRun`.
+- Types: `PageRef`, `PageHeader`, `Record`, `PageCodec`, `Page`, `Sink`, `Region`, `RunReader`, `RunPageView`, `RunIterator`, `RunBuilder`, `RunSet`.
+- Functions & Methods:
+  - `func DefaultCodec() PageCodec` — CRC32C-authenticated 40-byte header + 4-byte trailer storing the full 16-byte `StoreID`.
+  - `func CompareRecord(a, b Record) int`
+  - `func EncodeRunPage(...) ([]byte, error)` / `OpenRunPage(...) (RunPageView, error)`
+  - `func NewRunBuilder(...) (*RunBuilder, error)` / `NewStreamingRunBuilder(...) (*RunBuilder, error)` (`Add`, `Finish`)
+  - `func NewRunSet(...) (*RunSet, error)` (`Add`, `Finish`)
+  - `func MergePair(...) (Region, error)` / `MergeRuns(...) (Region, error)`
+  - `func ForEachMerged(...) error` — ordered streaming consumer verifying contiguity, ordinals, and strict ascending order.

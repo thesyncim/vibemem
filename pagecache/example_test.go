@@ -1,0 +1,38 @@
+package pagecache_test
+
+import (
+	"bytes"
+	"fmt"
+	"log"
+
+	"github.com/thesyncim/vibemem/pagecache"
+)
+
+func ExampleCache() {
+	const pageSize = 4096
+	data := make([]byte, 2*pageSize)
+	copy(data[pageSize:], "hello pagecache")
+
+	cache, err := pagecache.New(bytes.NewReader(data), pagecache.Options{
+		PageSize:      pageSize,
+		ResidentBytes: 4 * pageSize,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer func() {
+		if err := cache.Close(); err != nil {
+			log.Fatal(err)
+		}
+	}()
+
+	key := pagecache.Key{Offset: pageSize, LogicalID: 2, Generation: 1, Length: pageSize, Kind: 1}
+	lease, err := cache.Acquire(key)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(string(lease.Payload()[:15]))
+	lease.Release()
+	// Output:
+	// hello pagecache
+}

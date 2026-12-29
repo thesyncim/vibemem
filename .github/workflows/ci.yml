@@ -36,7 +36,10 @@ jobs:
       - name: test -tags mempoison
         run: go test -tags mempoison -count=1 -v ./...
       - name: fuzz smoke
-        run: go test -fuzz=FuzzAllocator -fuzztime=5s .
+        run: |
+          go test -fuzz=FuzzAllocator -fuzztime=5s .
+          go test -fuzz=FuzzBlockAllocator -fuzztime=5s ./pagecache
+          go test -fuzz=FuzzOpenRunPage -fuzztime=5s ./extsort
 
   cross-build:
     runs-on: ubuntu-latest
@@ -62,3 +65,6 @@ jobs:
           GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./scratchlease
           GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./storemem
           GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./arena
+          GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./arenapool
+          GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./pagecache
+          GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./extsort

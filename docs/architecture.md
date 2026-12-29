@@ -170,3 +170,32 @@ Package `github.com/thesyncim/vibemem/arena` provides two zero-`unsafe`, single-
 
 - **`ByteSlabArena`**: geometric bump allocator (`4 KiB` to `256 KiB` standard slabs, dedicated exact-sized slabs above `256 KiB`) where previously filled slabs never move or reallocate, preventing earlier subslices from pinning abandoned arrays. Callers with deterministic `Release()` can call `EnableOffHeap(pool, tier)` to lease max-sized slabs from a `memlife.TieredSlab` tier with clean Go-heap fallback.
 - **`GenPool[T]`**: recycles superseded slice generations across fill/reset cycles using separate `free` and `retired` lists bounded by the high-water `peak` count. Chunks smaller than `installedCap` are cleared and dropped during `Recycle` so GC can reclaim early growth rungs; `ChunkCap` computes overflow-safe geometric growth clamped to `[minCap, maxCap]`.
+
+## Pooled Anonymous Arenas (`arenapool`)
+
+Package `github.com/thesyncim/vibemem/arenapool` caches exact-size anonymous `mmap` arenas (3 MiB..128 MiB by default, up to 8 entries / 256 MiB idle) to eliminate repeated OS zero-fill soft page faults across arena create/release cycles:
+
+- On `Release`, `mincore` identifies already-resident OS pages and zeroes only those contiguous runs, preventing cross-tenant data leakage without faulting virgin tail pages.
+- Eviction is FIFO (keeping the hottest arenas resident); failed `munmap` calls keep arenas at the front of the idle list and charged under `memlife.TagStoreIOArena` so `MappedBytes()` remains exact and retries occur on subsequent evictions or `Drain`.
+- `Reclaim` invokes `madvise(MADV_DONTNEED)` to release physical backing pages immediately.
+- Non-Unix platforms fall back cleanly to zero-`unsafe` Go-heap slices.
+
+## Fixed-Budget Buffer Pool (`pagecache`)
+
+Package `github.com/thesyncim/vibemem/pagecache` is a zero-`unsafe`, fixed-budget buffer pool built over `arenapool` and `memlife.NewPool`:
+
+- **Pointer-free frame directory**: Frames (`frameControl`, <= 88 bytes, zero Go pointers) live in lazy 256-slot blocks so small working sets on large `ResidentBytes` budgets allocate minimal metadata. Parsed user metadata attaches via separate lazy `sidecarBlock` atomic pointers checked by frame epoch.
+- **Lock-free Add-first seqlock pinning**: Readers announce a pin in one of 64 128-byte-strided `pinSlot` shards (pooled via `memlife.NewPool`), then verify `epoch`, `frameReady`, and full `Key`. Destroyers bump `epoch` and drain transient announcements via bounded spin before mutating or recycling a frame.
+- **Exact-span zone allocator**: `blockAllocator` partitions the arena into `MaxPageSize` zones segregated by small (`< 4` quanta) vs large spans, using lazy 256-slot narrow (`uint16`) or wide (`uint32`) block arrays and coalescing strictly within zone boundaries.
+- **S3-FIFO + CLOCK eviction**: Scan-resistant `small` and `main` epoch-tagged rings with an open-addressed ghost table promote returning pages directly to `main`; a 2-bit saturating frequency counter avoids atomic RMWs once hot. Multi-quantum extents use bounded exact-span victim window scoring.
+- **Dirty-zone placement & fencing**: Per-zone dirty counts and an open-zone bitmap place single-quantum dirty pages into already-dirty zones first, preserving whole `FreeZones` for multi-quantum extents. `UnfencedDirtyGeneration` survives `MarkDurable` until retired via `ReleaseWritePin` / `MarkUnreachable`.
+- **Portable I/O & coalescing**: Concurrent demand misses coalesce on `frameLoading`; bounded prefetch requests queue into a zero-dependency ring drained by portable `io.ReaderAt` workers.
+
+## External Merge-Sort Engine (`extsort`)
+
+Package `github.com/thesyncim/vibemem/extsort` is a zero-`unsafe`, stdlib-only external merge-sort engine for ordered `(IndexID, Key, TileID, Mask)` bitmask records:
+
+- **`PageCodec` abstraction**: Frames fixed-size run pages with pluggable header, trailer, seal, open, and key-validation hooks. `DefaultCodec` provides a self-contained CRC32C format with a 40-byte header carrying the full 16-byte `StoreID`.
+- **Bounded run builder**: `RunBuilder` caps unsorted windows by both descriptor count and key-arena bytes, sorting and OR-coalescing duplicate keys into contiguous authenticated run pages.
+- **64-level binary ladder & k-way merge**: `RunSet` merges equal-level runs immediately (`O(log runs)` descriptors and rewrite work); `MergeRuns` performs multi-pass fixed-fan-in (`MaxFanIn = 64`) merges rediscovering run boundaries purely from page headers.
+- **`ForEachMerged`**: Streams merged records in ascending order while validating contiguity, page ordinals, termination flags, and strict inter-page ordering.

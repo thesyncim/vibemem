@@ -117,10 +117,27 @@ Under `go test -tags memguard -v -count=1 ./...`, each failure mode spawns an is
 - `arena_test.go` — `TestByteSlabArenaMultiSlabAndOversized`, `TestByteSlabArenaZeroAllocsWarmAndResetExact`, `TestByteSlabArenaOffHeapLifecycleAndZeroLeak` (0 allocs warm, value-copy `Release`, `memlife.AssertDeltaZero`), `TestByteSlabArenaConcurrentIndependent`, `TestGenPoolLifecycleAndZeroAllocs`.
 - `example_test.go` — `ExampleByteSlabArena`, `ExampleGenPool`.
 
+### Pooled Anonymous Arenas (`arenapool/`)
+
+- `pool_unix_test.go` — `TestPoolReuseClearsResidentPagesAndTracksBytes`, `TestPoolDoubleReleaseDetected`, `TestPoolEvictionAndDrainRetry`, `TestPoolConcurrentAllocateRelease`, `TestPoolDirectSmallAndReclaim`, `BenchmarkPoolAllocateRelease`.
+- `example_test.go` — `ExamplePool`.
+
+### Fixed-Budget Buffer Pool (`pagecache/`)
+
+- `cache_test.go` — `TestFrameControlPointerFreeAndCompact` (pointer-free + `<= 88 B`), `TestCacheAcquireHintedSidecarAndPrefetch`, `TestCacheCoalescesConcurrentMisses`, `TestCacheDirtyZonesInPlaceCanonicalAndReclaim`, `TestCacheS3FIFOScanResistance`, `TestCacheDiscardDirtyAndRefusalDiagnostic`, `BenchmarkCacheHotReadParallel`.
+- `blocks_fuzz_test.go` — `FuzzBlockAllocator` (zone boundaries, no double allocation, full reclamation).
+- `example_test.go` — `ExampleCache`.
+
+### External Merge-Sort Engine (`extsort/`)
+
+- `extsort_test.go` — `TestRunBuilderAndMergeRunsCoalesceAndOrder`, `TestStreamingRunSetBinaryLadder`, `TestOpenRunPageRejectsCorruptionAndStoreMismatch`, `BenchmarkRunBuilderAndMerge`.
+- `extsort_fuzz_test.go` — `FuzzOpenRunPage`.
+- `example_test.go` — `ExampleRunSet`.
+
 ## Benchmark Reproduction
 
 ```bash
 go test -run=^$ -bench=BenchmarkAllocator -benchmem -count=3 .
 GOEXPERIMENT=simd go test -run=^$ -bench='Benchmark(PoisonFill|VerifyCanary)' -benchmem -count=3 .
-go test -run=^$ -bench=. -benchmem -count=1 ./memlife ./spill ./scratchlease
+go test -run=^$ -bench=. -benchmem -count=1 ./memlife ./spill ./scratchlease ./arenapool ./pagecache ./extsort
 ```

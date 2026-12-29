@@ -1,9 +1,9 @@
 # vibemem
 
-A pure-Go, zero-CGO off-heap memory management suite modeled on `jemalloc`, with lifecycle tracking (`memlife`), mmap-backed scratch spilling (`spill`), bounded scratch buffer leasing (`scratchlease`), anonymous metadata blocks (`storemem`), and immutable slab arenas / generational slice recyclers (`arena`).
+A pure-Go, zero-CGO off-heap memory management suite modeled on `jemalloc`, with lifecycle tracking (`memlife`), mmap-backed scratch spilling (`spill`), bounded scratch buffer leasing (`scratchlease`), anonymous metadata blocks (`storemem`), immutable slab arenas / generational slice recyclers (`arena`), pooled anonymous mmap arenas (`arenapool`), a fixed-budget S3-FIFO/CLOCK buffer pool (`pagecache`), and an external merge-sort engine (`extsort`).
 
 - **Zero CGO** across all packages
-- **Zero `"unsafe"` imports** in `vibemem`, `memlife`, `scratchlease`, `storemem`, and `arena`; `spill` isolates `"unsafe"` to 2 Unix `mmap` files (`spill/mmap_unix.go`, `spill/trim_darwin.go`)
+- **Zero `"unsafe"` imports** in `vibemem`, `memlife`, `scratchlease`, `storemem`, `arena`, `pagecache`, and `extsort`; `spill` isolates `"unsafe"` to 2 Unix `mmap` files (`spill/mmap_unix.go`, `spill/trim_darwin.go`), and `arenapool` isolates `"unsafe"` to `arenapool/pool_unix.go` (`mincore` + pointer identity)
 - **Minimal dependencies**: `golang.org/x/sys` (`v0.47.0`), `github.com/thesyncim/vibekit` (`v0.2.0`, `bufpoison`), `github.com/thesyncim/vibejson` (`v0.11.1`, `x/byteview`)
 - **GC-invisible storage**: anonymous `mmap` extents on Unix (Go-heap fallback on `!unix`)
 - **OS RSS reclamation**: `madvise(MADV_DONTNEED)` + `munmap` on idle extent decay, `Purge()`, and `Close()`
@@ -27,6 +27,9 @@ A pure-Go, zero-CGO off-heap memory management suite modeled on `jemalloc`, with
 | `github.com/thesyncim/vibemem/scratchlease` | None | Bounded, single-owner scratch buffer pools: `Pool[T]` (8 cache-line-padded atomic slots), `Elastic[T]` (up to 64 stacked buffers), and `WithFirst[T]` (inline + elastic spare) |
 | `github.com/thesyncim/vibemem/storemem` | None | Pointer-free anonymous `mmap` metadata `Block` (`Allocate`, `MappedBytes`) with Go-heap fallback on non-Unix platforms and `memlife` tracking |
 | `github.com/thesyncim/vibemem/arena` | None | Zero-`unsafe` immutable-slab `ByteSlabArena` (optional `memlife.TieredSlab` off-heap leasing) and generational slice recycler `GenPool[T]` (`ChunkCap`) |
+| `github.com/thesyncim/vibemem/arenapool` | 1 Unix file | Pooled exact-size anonymous `mmap` arenas (3..128 MiB) with `mincore` resident-only scrubbing, FIFO eviction, `MADV_DONTNEED` reclamation, and `memlife` tracking |
+| `github.com/thesyncim/vibemem/pagecache` | None | Fixed-budget buffer pool with pointer-free lazy frame blocks (`<= 88 B`), 64-shard seqlock pinning, exact-span zone allocator, S3-FIFO + CLOCK eviction, dirty-zone placement, and portable prefetch |
+| `github.com/thesyncim/vibemem/extsort` | None | Stdlib-only external merge-sort engine with pluggable `PageCodec` (`DefaultCodec` CRC32C), bounded `RunBuilder`, 64-level `RunSet` binary merge ladder, multi-pass `MergeRuns`, and `ForEachMerged` |
 
 ## Components (root package `vibemem`)
 
@@ -84,7 +87,7 @@ func main() {
 }
 ```
 
-See [example_test.go](example_test.go), [memlife/example_test.go](memlife/example_test.go), [spill/example_test.go](spill/example_test.go), [scratchlease/example_test.go](scratchlease/example_test.go), [storemem/example_test.go](storemem/example_test.go), and [arena/example_test.go](arena/example_test.go) for runnable `Example*` doc tests covering all six packages.
+See [example_test.go](example_test.go), [memlife/example_test.go](memlife/example_test.go), [spill/example_test.go](spill/example_test.go), [scratchlease/example_test.go](scratchlease/example_test.go), [storemem/example_test.go](storemem/example_test.go), [arena/example_test.go](arena/example_test.go), [arenapool/example_test.go](arenapool/example_test.go), [pagecache/example_test.go](pagecache/example_test.go), and [extsort/example_test.go](extsort/example_test.go) for runnable `Example*` doc tests covering all nine packages.
 
 ## Build Tags
 
@@ -134,6 +137,14 @@ Measured in an external CGO test harness (`GOEXPERIMENT=simd`, `-count=1`) linki
 | `PoisonFill` (`0xDB`) | **284.6 ns/op (57.6 GB/s)** | 840.5 ns/op (19.5 GB/s) | **2.95×** |
 | `VerifyCanary` (128-bit keyed) | **317.7 ns/op (51.6 GB/s)** | 852.5 ns/op (19.2 GB/s) | **2.68×** |
 
+### `v0.4.0` Packages (`GOMAXPROCS=2`, median of 3 runs, Apple M4 Max `darwin/arm64`, `go1.27.0`)
+
+| Benchmark | Time / op | Bytes / op | Allocs / op |
+| --- | ---: | ---: | ---: |
+| `arenapool.BenchmarkPoolAllocateRelease-2` (4 MiB warm pool round-trip) | **172.8 µs/op** | 0 B/op | 0 allocs/op |
+| `pagecache.BenchmarkCacheHotReadParallel-2` (hinted seqlock hot hit + release) | **101.9 ns/op** | 0 B/op | 0 allocs/op |
+| `extsort.BenchmarkRunBuilderAndMerge-2` (512 records, 4 KiB CRC32C pages) | **1.037 ms/op** | 307,224 B/op | 99 allocs/op |
+
 ### GC Impact
 
 Allocating and faulting in **128 MiB** (512 × 256 KiB) from `Allocator` (`TestAllocatorZeroGCHeapImpact`):
@@ -149,6 +160,8 @@ go test -tags memguard -v -count=1 ./...
 go test -tags mempoison -count=1 ./...
 GOEXPERIMENT=simd go test -race -count=1 ./...
 go test -fuzz=FuzzAllocator -fuzztime=5s .
+go test -fuzz=FuzzBlockAllocator -fuzztime=5s ./pagecache
+go test -fuzz=FuzzOpenRunPage -fuzztime=5s ./extsort
 ```
 
 ## License
