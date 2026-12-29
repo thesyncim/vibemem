@@ -38,9 +38,8 @@ func (b *VibeMemBackend) Alloc(size int, tag Tag) (*Region, error) {
 		return nil, err
 	}
 	clear(buf)
-	alloc := b.alloc
 	return NewRegion(tag, buf, func([]byte) error {
-		return alloc.Free(h)
+		return b.releaseHandle(h)
 	}), nil
 }
 
@@ -62,15 +61,26 @@ func (b *VibeMemBackend) NewArena(tag Tag, capBytes int) (Arena, error) {
 	}
 	clear(buf)
 	trackID := RecordAlloc(tag, uint64(cap(buf)))
-	alloc := b.alloc
 	return &heapArena{
 		tag:     tag,
 		buf:     buf,
 		trackID: trackID,
 		release: func([]byte) error {
-			return alloc.Free(h)
+			return b.releaseHandle(h)
 		},
 	}, nil
+}
+
+// A region or arena may outlive Close. A successful late Free can create
+// a new cached extent (or a quarantine entry) after the initial Purge.
+// Only scan for empties when the backend has stopped accepting work and
+// the last outstanding allocation has been returned.
+func (b *VibeMemBackend) releaseHandle(h vibemem.Handle) error {
+	err := b.alloc.Free(h)
+	if b.closed.Load() && b.alloc.Stats().LiveObjects == 0 {
+		b.alloc.Purge()
+	}
+	return err
 }
 
 // Purge releases empty cached extents back to the OS via vibemem.

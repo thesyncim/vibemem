@@ -42,6 +42,7 @@ Each `extent` maintains:
 - `freeBits []uint64` — exact 1-bit-per-slot free bitmap (`1` = free, `0` = live).
 - `gens []uint32` — monotonic 25-bit generation counter per slot (range `1..33,554,431`; wraps past `0`).
 - `reqSizes []uint32` — exact requested byte length per slot so `Bytes(h)` returns the clipped slice and `Stats().LiveBytes` stays byte-exact on `Free`.
+- `partPos uint16` records the position in the bin’s partial list while the extent has both live and free slots. Under the bin lock, removing an emptying extent moves the last entry into the gap and updates its position in constant time.
 
 ## Extent Decay and RSS Reclamation
 
@@ -127,7 +128,7 @@ Package `github.com/thesyncim/vibemem/memlife` provides a pluggable allocator in
 - **Backends**:
   - `HeapBackend` — Go byte slices; serves as fallback and executable contract reference.
   - `MmapBackend` — anonymous page-rounded `syscall.Mmap` mappings on Unix (heap fallback on `!unix`).
-  - `VibeMemBackend` — delegates `Alloc` and `NewArena` to a sharded `*vibemem.Allocator`, exposing `Purge()` and `Stats()`.
+  - `VibeMemBackend` — delegates `Alloc` and `NewArena` to a sharded `*vibemem.Allocator`, exposing `Purge()` and `Stats()`. Closing the backend purges empty extents immediately. Outstanding regions and arenas remain usable. Their final release triggers another purge to reclaim newly empty extents and guard quarantine entries.
 - **Tagged pools and structures**: `Pool[T]` (bounded generic `sync.Pool` wrapper with `reset` drop hook), `BytePool` (zero-boxing `*[]byte` pool using `vibekit/bufpoison` on return), `OffHeapSlab`, `TieredSlab`, and `ByteVec` (all charged to `memlife.Tag`).
 
 ## Disk-Backed Scratch Spilling (`spill`)

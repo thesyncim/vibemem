@@ -299,6 +299,7 @@ type extent struct {
 	slotSize int
 	capacity int
 	prevGen  uint32
+	partPos  uint16 // valid only while listed in classBin.partialExtID
 }
 
 func (e *extent) isFree(slot uint32) bool {
@@ -516,7 +517,7 @@ func (a *Allocator) allocOnShard(shard uint32, size int) (Handle, []byte, error)
 	} else if n := len(bin.emptyExtIDs); n > 0 {
 		extIdx = bin.emptyExtIDs[n-1]
 		bin.emptyExtIDs = bin.emptyExtIDs[:n-1]
-		bin.partialExtID = append(bin.partialExtID, extIdx)
+		bin.addPartial(extIdx)
 	} else {
 		newIdx, err := a.growBinLocked(bin, class)
 		if err != nil {
@@ -524,7 +525,7 @@ func (a *Allocator) allocOnShard(shard uint32, size int) (Handle, []byte, error)
 			return 0, nil, err
 		}
 		extIdx = newIdx
-		bin.partialExtID = append(bin.partialExtID, extIdx)
+		bin.addPartial(extIdx)
 	}
 
 	ext := &bin.extents[extIdx]
@@ -822,7 +823,7 @@ func (a *Allocator) freeSharded(h Handle) error {
 
 	if ext.live == 0 {
 		if !wasFull {
-			removeUint16(&bin.partialExtID, uint16(extIdx))
+			bin.removePartial(uint16(extIdx))
 		}
 		if len(bin.emptyExtIDs) >= a.maxEmptyExtBin {
 			_ = a.releaseExtentLocked(bin, uint16(extIdx))
@@ -830,7 +831,7 @@ func (a *Allocator) freeSharded(h Handle) error {
 			bin.emptyExtIDs = append(bin.emptyExtIDs, uint16(extIdx))
 		}
 	} else if wasFull {
-		bin.partialExtID = append(bin.partialExtID, uint16(extIdx))
+		bin.addPartial(uint16(extIdx))
 	}
 	bin.mu.Unlock()
 
@@ -889,16 +890,22 @@ func (a *Allocator) freeLarge(h Handle) error {
 	return canaryErr
 }
 
-func removeUint16(s *[]uint16, target uint16) {
-	xs := *s
-	for i, v := range xs {
-		if v == target {
-			last := len(xs) - 1
-			xs[i] = xs[last]
-			*s = xs[:last]
-			return
-		}
+// The caller holds bin.mu. At most maxExtentsPerBin entries exist, so
+// a uint16 is sufficient. Allocation always pops from the end of the list.
+func (bin *classBin) addPartial(id uint16) {
+	bin.extents[id].partPos = uint16(len(bin.partialExtID))
+	bin.partialExtID = append(bin.partialExtID, id)
+}
+
+func (bin *classBin) removePartial(id uint16) {
+	i := int(bin.extents[id].partPos)
+	last := len(bin.partialExtID) - 1
+	if i != last {
+		moved := bin.partialExtID[last]
+		bin.partialExtID[i] = moved
+		bin.extents[moved].partPos = uint16(i)
 	}
+	bin.partialExtID = bin.partialExtID[:last]
 }
 
 // Purge reclaims all completely empty mmap extents via madvise(MADV_DONTNEED)
