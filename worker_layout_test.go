@@ -1,0 +1,129 @@
+package vibemem
+
+import (
+	"math/bits"
+	"reflect"
+	"testing"
+)
+
+func TestWorkerHandlePrefixAndFreeLinks(t *testing.T) {
+	for _, owner := range []uint8{0, 1, 254, 255} {
+		for _, adaptive := range []bool{false, true} {
+			var w Worker
+			cfg := WorkerConfig{ID: owner, Adaptive: adaptive}
+			cfg.Slots[0] = 4
+			if err := w.Init(cfg); err != nil {
+				t.Fatal(err)
+			}
+			var hs [3]WorkerHandle
+			for i := range hs {
+				h, p, err := w.Alloc(64)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p[0] = byte(i + 1)
+				hs[i] = h
+			}
+			// Slot 1 now contains the free link for slot 2. A fabricated
+			// handle with the link's generation must still be rejected.
+			for _, h := range []WorkerHandle{hs[2], hs[1]} {
+				if err := w.Free(h); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := w.Stats()
+			for _, h := range []WorkerHandle{
+				hs[0] + 1<<24, hs[0] - 1<<24, // wrap the owner at both ends
+				hs[0] | 15<<20, hs[0] | (workerSlots - 1),
+				hs[0] + 4, hs[0] + 3, hs[0] & 0xffffffff,
+				hs[1] + 1<<32, hs[2] + 1<<32, ^WorkerHandle(0),
+			} {
+				if _, ok := w.Bytes(h); ok {
+					t.Fatalf("resolved invalid handle %x", h)
+				}
+				if _, _, err := w.Reissue(h); err != ErrStaleHandle {
+					t.Fatalf("renewed %x: %v", h, err)
+				}
+				if err := w.Free(h); err != ErrDoubleFree {
+					t.Fatalf("freed %x: %v", h, err)
+				}
+			}
+			if p, ok := w.Bytes(hs[0]); !ok || p[0] != 1 || w.Stats() != before {
+				t.Fatal("invalid handle changed a live allocation")
+			}
+			if err := w.Free(hs[0]); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// Check the worst case per block. Comparing a single benchmark's peak
+// would miss growth for sparse configurations or partially filled blocks.
+func TestWorkerMemoryBudget(t *testing.T) {
+	if bits.UintSize != 64 {
+		t.Skip("64-bit directory")
+	}
+	if w, q := reflect.TypeFor[Worker]().Size(), reflect.TypeFor[ReturnQueue]().Size(); w > 3488 || q > 2176 {
+		t.Fatalf("control storage exceeds v0.3.5: worker %d, queue %d", w, q)
+	}
+	for _, n := range []uint32{1, 2, 7, 31, 32, 63, 64, 127, 128, 129, 257, 4096, workerSlots} {
+		var cfg WorkerConfig
+		for i := range cfg.Slots {
+			cfg.Slots[i] = n
+		}
+		for _, adaptive := range []bool{false, true} {
+			cfg.Adaptive = adaptive
+			p, m, err := cfg.Layout()
+			if err != nil {
+				t.Fatal(err)
+			}
+			perSlot := 8
+			if adaptive {
+				perSlot = 16
+			}
+			if m != int(n)*NumSizeClasses*perSlot {
+				t.Fatal("metadata budget", m)
+			}
+			var w Worker
+			w.layout(cfg, workerBlockTarget(p, NumSizeClasses))
+			for class, width := range sizeClassTable {
+				b := &w.classes[class]
+				for first := uint32(0); first < n; first += b.blockSlots {
+					count := int(min(n-first, b.blockSlots))
+					previous := count * width
+					if width >= 4096 {
+						previous += 128 * (count + int(first&127))
+					}
+					length := count*b.stride + b.skew(b.block(first))
+					if b.stride < width || length > previous {
+						t.Fatalf("class %d at %d: %d bytes, budget %d", class, first, length, previous)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestReturnQueueOwnerRange(t *testing.T) {
+	for id := 0; id < 256; id++ {
+		var q ReturnQueue
+		if !q.bind(uint8(id)) {
+			t.Fatal(id)
+		}
+		for _, owner := range []uint8{uint8(id - 1), uint8(id), uint8(id + 1)} {
+			for class := 0; class < 16; class++ {
+				for _, i := range []int{0, workerSlots - 1} {
+					h := WorkerHandle(1)<<32 | WorkerHandle(owner)<<24 | WorkerHandle(class)<<20 | WorkerHandle(i)
+					want := owner == uint8(id) && class < NumSizeClasses
+					if validReturn(h, q.upper.Load()) != want || validReturn(h&0xffffffff, q.upper.Load()) {
+						t.Fatalf("bound ID %d, handle %x", id, h)
+					}
+				}
+			}
+		}
+	}
+}

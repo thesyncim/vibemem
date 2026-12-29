@@ -7,7 +7,7 @@ import "encoding/binary"
 // repeat across calls. No-op on caller-owned regions and heap-backed targets.
 // Call only from the owner.
 func (w *Worker) Trim() (int, error) {
-	if w == nil || w.closed || w.meta == nil {
+	if w == nil || w.shift == 0 {
 		return 0, ErrClosed
 	}
 	if !outsideHeap || !w.owned {
@@ -40,9 +40,9 @@ func (w *Worker) Trim() (int, error) {
 					i = b.high - 1
 					continue
 				}
-				off := b.meta + (int(i) << w.shift)
+				off := int(b.meta) + (int(i) << w.shift)
 				n := binary.LittleEndian.Uint32(w.meta[off:])
-				if n == 0 || n&freeLink != 0 {
+				if n&workerLive == 0 {
 					continue
 				}
 				pos := start + int(i-first)*b.stride

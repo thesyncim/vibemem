@@ -23,18 +23,22 @@ const (
 // either a complete handle (nonzero generation) or a batch length (1..32).
 type ReturnQueue struct {
 	state atomic.Uint64
-	owner atomic.Uint32 // ID + 1, zero until bound
+	upper atomic.Uint32 // largest valid low word for this owner, zero until bound
 	_     uint32
 	ready [returnLanes]atomic.Uint64
 	_     [48]byte
 	slots [returnLanes][ReturnBatchSize]WorkerHandle
 }
 
-func (q *ReturnQueue) bind(id uint8) bool { return q.owner.CompareAndSwap(0, uint32(id)+1) }
-func (q *ReturnQueue) shutdown() bool     { return q.state.CompareAndSwap(0, queueClosed) }
+func (q *ReturnQueue) bind(id uint8) bool {
+	return q.upper.CompareAndSwap(0, uint32(id)<<24|(NumSizeClasses<<20-1))
+}
 
-func validReturn(h WorkerHandle, owner uint32) bool {
-	return uint32(h.Owner())+1 == owner && h>>32 != 0 && uint32(h)>>20&15 < NumSizeClasses
+func (q *ReturnQueue) shutdown() bool { return q.state.CompareAndSwap(0, queueClosed) }
+
+func validReturn(h WorkerHandle, upper uint32) bool {
+	// Every valid low word lies in one consecutive range of 15 classes.
+	return upper-uint32(h) < NumSizeClasses<<20 && h>>32 != 0
 }
 
 // SubmitOne transfers one handle using the same ownership rules as Submit.
@@ -42,22 +46,37 @@ func (q *ReturnQueue) SubmitOne(h WorkerHandle) error {
 	if q == nil {
 		return ErrClosed
 	}
-	owner := q.owner.Load()
-	if owner == 0 {
+	state := q.state.Load()
+	upper := q.upper.Load()
+	if upper == 0 || state == queueClosed {
 		return ErrClosed
 	}
-	if !validReturn(h, owner) {
-		if q.state.Load() == queueClosed {
-			return ErrClosed
-		}
+	if !validReturn(h, upper) {
 		return ErrStaleHandle
 	}
 	// Keep the generation in place. Move the class and slot into bits 8..31.
-	msg := uint64(h)&0xffffffff00000000 | uint64(uint32(h)<<8) | inlineBit
-	if q.state.Load() == 0 && q.state.CompareAndSwap(0, msg) {
-		return nil
+	msg := uint64(h)&workerGenMask | uint64(uint32(h)<<8) | inlineBit
+	for {
+		if state&inlineBit == 0 {
+			if q.state.CompareAndSwap(state, state|msg) {
+				return nil
+			}
+		} else {
+			free := ^state & reservedMask
+			if free == 0 {
+				return ErrReturnsFull
+			}
+			claim := free & -free
+			if q.state.CompareAndSwap(state, state|claim) {
+				q.ready[bits.TrailingZeros64(claim)].Store(uint64(h))
+				return nil
+			}
+		}
+		state = q.state.Load()
+		if state == queueClosed {
+			return ErrClosed
+		}
 	}
-	return q.publish([]WorkerHandle{h}, msg)
 }
 
 // Submit transfers an entire batch or none. On success callers must stop
@@ -74,29 +93,19 @@ func (q *ReturnQueue) Submit(handles []WorkerHandle) error {
 	if len(handles) == 0 || len(handles) > ReturnBatchSize {
 		return ErrInvalidSize
 	}
-	owner := q.owner.Load()
-	if owner == 0 || q.state.Load() == queueClosed {
+	upper := q.upper.Load()
+	if upper == 0 || q.state.Load() == queueClosed {
 		return ErrClosed
 	}
 	for _, h := range handles {
-		if !validReturn(h, owner) {
+		if !validReturn(h, upper) {
 			return ErrStaleHandle
 		}
 	}
-	return q.publish(handles, 0)
-}
-
-func (q *ReturnQueue) publish(handles []WorkerHandle, msg uint64) error {
 	for {
 		state := q.state.Load()
 		if state == queueClosed {
 			return ErrClosed
-		}
-		if msg != 0 && state&inlineBit == 0 {
-			if q.state.CompareAndSwap(state, state|msg) {
-				return nil
-			}
-			continue
 		}
 		available := ^state & reservedMask
 		if available == 0 {
@@ -104,13 +113,8 @@ func (q *ReturnQueue) publish(handles []WorkerHandle, msg uint64) error {
 		}
 		i := bits.TrailingZeros64(available)
 		if q.state.CompareAndSwap(state, state|1<<i) {
-			// Single returns never touch batch storage, even under contention.
-			if msg != 0 {
-				q.ready[i].Store(uint64(handles[0]))
-			} else {
-				n := copy(q.slots[i][:], handles)
-				q.ready[i].Store(uint64(n))
-			}
+			n := copy(q.slots[i][:], handles)
+			q.ready[i].Store(uint64(n))
 			return nil
 		}
 	}
@@ -120,7 +124,7 @@ func (q *ReturnQueue) publish(handles []WorkerHandle, msg uint64) error {
 // returning the successful count and the first error, including duplicate or
 // stale handles. The owner chooses when to pay for this work.
 func (w *Worker) Drain() (int, error) {
-	if w == nil || w.closed || w.meta == nil {
+	if w == nil || w.shift == 0 {
 		return 0, ErrClosed
 	}
 	q := w.queue
@@ -136,7 +140,16 @@ func (w *Worker) Drain() (int, error) {
 	n := 0
 	var first error
 	if state>>32 != 0 {
-		h := WorkerHandle(state&0xffffffff00000000 | uint64(w.id)<<24 | uint64(uint32(state)>>8))
+		h := WorkerHandle(state&workerGenMask | uint64(w.id)<<24 | uint64(uint32(state)>>8))
+		// The snapshot contains the entire handle. Release its lane before
+		// touching local metadata so the next producer can publish inline.
+		if pending == inlineBit {
+			q.state.And(reservedMask ^ inlineBit)
+			if err := w.Free(h); err != nil {
+				return 0, err
+			}
+			return 1, nil
+		}
 		if first = w.Free(h); first == nil {
 			n++
 		}
@@ -146,6 +159,8 @@ func (w *Worker) Drain() (int, error) {
 	for pending != 0 {
 		i := bits.TrailingZeros64(pending)
 		pending &= pending - 1
+		// Only the owner clears a publication. Its reservation stays set
+		// until the entire batch has been consumed, so no exchange is needed.
 		word := q.ready[i].Load()
 		if word == 0 {
 			continue // producer has reserved the lane but has not published it
