@@ -233,9 +233,10 @@ func BenchmarkWorkerSessionChurn(b *testing.B) {
 			b.Error(err)
 			return
 		}
-		stats := a.Stats()
-		reserved.Add(int64(stats.PayloadBytes + stats.MetadataBytes))
 		defer func() {
+			stats := a.Stats()
+			reserved.Add(int64(stats.PayloadBytes + stats.MetadataBytes))
+
 			if err := a.Close(); err != nil {
 				b.Error(err)
 			}

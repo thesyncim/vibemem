@@ -203,12 +203,22 @@ Package `github.com/thesyncim/vibemem/extsort` is a zero-`unsafe`, stdlib-only e
 
 ## Worker ownership and placement
 
-Each size class has a fixed payload base and a metadata base. A handle selects
-a slot by index within the class. Resolving it checks owner, bounds, live size
-and generation before exposing a capacity-clipped view. Each lane keeps 16
-indices locally and chains surplus free indices through idle metadata words.
+A Worker maps a contiguous metadata range per class. Each live word holds a
+generation and requested size. A free word holds the next slot and its next
+generation with a marker bit. Each lane needs only one head. These links
+survive releasing an entire payload block. Resolving a handle checks owner,
+bounds, live size and generation before exposing a capacity-clipped view.
 The owner updates counters directly. No TLS lookup, thread pinning, background
 goroutine or queue polling is required to allocate or free locally.
+
+The Worker holds a fixed directory of 64 byte slices. Fixed storage uses
+one slice per class. In on-demand mode the layout allows one partial block
+per class and divides the remaining directory entries in proportion to
+configured bytes. The target block size has a 64 KiB floor. A precomputed
+reciprocal maps a 20-bit slot index to a block without division. For classes
+of 4 KiB and above, slot starts are staggered by 128 bytes across consecutive
+slots, including across block boundaries, to spread header and tail accesses
+across cache sets. These gaps are outside the slices returned to callers.
 
 Adaptive placement learns from age at free, including time queued for return.
 Long-lived streams grow from the high end of each class and short-lived ones
@@ -216,7 +226,10 @@ from the low end. Either can reuse the other's free slots at capacity. This
 can concentrate survivors without moving live views. Incorrect predictions
 can leave mixed pages and add bookkeeping cost.
 
-A producer reserves a free queue slot by atomic compare-and-swap, copies its
-handles and publishes the ready bit. The owner reads only published slots and
-clears both bits after processing. Shutdown requires an empty reservation
-mask, so it cannot race past a producer holding an unpublished slot.
+The remote queue reserves eight lanes in the low byte of a single atomic
+word. One lane can publish a complete handle in the other 56 bits because
+the owner ID is fixed. A single compare-and-swap transfers ownership there.
+Other producers reserve a lane, copy their handles and publish an atomic
+count. The owner skips unpublished lanes, resets counts after consumption,
+then clears only the consumed reservations. Shutdown can change the state
+to closed only while the whole word is empty.
