@@ -1,6 +1,7 @@
 package vibemem
 
 import (
+	"encoding/binary"
 	"math"
 	"testing"
 )
@@ -150,5 +151,72 @@ func TestLocalSlabReissue(t *testing.T) {
 	}
 	if _, _, ok := s.Reissue(h); ok {
 		t.Fatal("returned closed slot")
+	}
+}
+
+func TestLocalSlabWordIdentity(t *testing.T) {
+	var s LocalSlab
+	if err := s.Init(127, 3); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var handles [3]SlabHandle
+	for i := range handles {
+		h, p, ok := s.Alloc()
+		if !ok {
+			t.Fatal("empty")
+		}
+		handles[i] = h
+		p[0] = byte(i)
+	}
+	if err := s.Free(handles[1]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Free(handles[2]); err != nil {
+		t.Fatal(err)
+	}
+	// Check both a next-index link and the end marker. Even a guessed
+	// next generation cannot resolve a slot before it is allocated.
+	for i := range 3 {
+		for _, gen := range []uint32{0, 2, math.MaxUint32} {
+			h := makeSlabHandle(uint32(i), gen)
+			if _, ok := s.Bytes(h); ok {
+				t.Fatal("resolved", h)
+			}
+			if _, _, ok := s.Reissue(h); ok {
+				t.Fatal("reissued", h)
+			}
+		}
+	}
+	for i := 2; i >= 1; i-- {
+		h, _, ok := s.Alloc()
+		if !ok || h != makeSlabHandle(uint32(i), 2) {
+			t.Fatal(h)
+		}
+		handles[i] = h
+	}
+	// The last generation wraps to one without changing the index.
+	h := makeSlabHandle(2, math.MaxUint32)
+	binary.LittleEndian.PutUint64(s.meta(2), uint64(h))
+	next, p, ok := s.Reissue(h)
+	if !ok || next != makeSlabHandle(2, 1) || cap(p) != 128 {
+		t.Fatal(next, ok)
+	}
+	handles[2] = next
+	for _, h := range handles {
+		if err := s.Free(h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range handles {
+		if _, ok := s.Bytes(h); ok {
+			t.Fatal("closed")
+		}
+		if _, _, ok := s.Reissue(h); ok {
+			t.Fatal("closed")
+		}
 	}
 }

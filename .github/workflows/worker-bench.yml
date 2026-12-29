@@ -71,7 +71,7 @@ jobs:
           print('CPUs in affinity mask:', len(os.sched_getaffinity(0)))
           if len(os.sched_getaffinity(0)) < 4:
               raise SystemExit('Need at least four vCPUs')
-          cases = '^Benchmark(SessionChurn|WorkerSessionChurn|BatchSessionChurn|FixedSessionChurn|SplitSessionChurn|WorkerReturn|WorkerReturnBurst|WorkerLocal|WorkerHandoff|WorkerCompletion)$'
+          cases = '^Benchmark(SessionChurn|WorkerSessionChurn|BatchSessionChurn|FixedSessionChurn|SplitSessionChurn|WorkerReturn|WorkerReturnBurst|WorkerLocal|LocalWorker|WorkerHandoff|WorkerCompletion)$'
           results = collections.defaultdict(list)
           for pair in range(8):
               for rev in (('base','head') if pair%2 == 0 else ('head','base')):

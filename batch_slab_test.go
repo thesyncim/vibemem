@@ -263,42 +263,60 @@ func benchmarkSlabSessions(b *testing.B, split bool) {
 			live[i] = h
 		}
 		for pb.Next() {
-			for range 32 {
-				i := next() % 128
-				size := sizes[next()%8]
-				dst := &persistent
-				nextLarge := size > width
-				if nextLarge {
-					dst = &large
-				}
-				var h SlabHandle
-				var p []byte
-				var ok bool
-				if nextLarge == tier[i] {
-					h, p, ok = dst.Reissue(live[i])
-				} else {
-					h, p, ok = dst.Alloc()
+			// A fixed-size pool needs no tier selection or per-position
+			// tier tags. Keep the two inner loops separate so the fixed
+			// policy only pays for the information it uses.
+			if !split {
+				for range 32 {
+					i := next() % 128
+					size := sizes[next()%8]
+					h, p, ok := persistent.Reissue(live[i])
 					if !ok {
-						b.Error("tier capacity")
+						b.Error("stale session")
 						return
 					}
-					src := &persistent
-					if tier[i] {
-						src = &large
+					live[i] = h
+					p = p[:size:size]
+					p[0], p[size-1] = 1, 2
+				}
+			} else {
+				for range 32 {
+					i := next() % 128
+					size := sizes[next()%8]
+					dst := &persistent
+					nextLarge := size > width
+					if nextLarge {
+						dst = &large
 					}
-					if err := src.Free(live[i]); err != nil {
-						b.Error(err)
+					var h SlabHandle
+					var p []byte
+					var ok bool
+					if nextLarge == tier[i] {
+						h, p, ok = dst.Reissue(live[i])
+					} else {
+						h, p, ok = dst.Alloc()
+						if !ok {
+							b.Error("tier capacity")
+							return
+						}
+						src := &persistent
+						if tier[i] {
+							src = &large
+						}
+						if err := src.Free(live[i]); err != nil {
+							b.Error(err)
+							return
+						}
+						tier[i] = nextLarge
+					}
+					if !ok {
+						b.Error("stale session")
 						return
 					}
-					tier[i] = nextLarge
+					live[i] = h
+					p = p[:size:size]
+					p[0], p[size-1] = 1, 2
 				}
-				if !ok {
-					b.Error("stale session")
-					return
-				}
-				live[i] = h
-				p = p[:size:size]
-				p[0], p[size-1] = 1, 2
 			}
 			id, err := burst.Begin()
 			if err != nil {

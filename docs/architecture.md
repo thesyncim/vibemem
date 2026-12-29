@@ -113,7 +113,7 @@ On Unix builds with `-tags memguard` (`memguard_unix.go`), `Allocator` routes ev
 
 ## Auxiliary Components (root package `vibemem`)
 
-- `LocalSlab` stores a generation and free-list link in eight bytes per slot after the payload. Live slots link to themselves. A high-water mark lets untouched slots stay uninitialized. This keeps slot metadata outside the Go heap on Unix. The owning worker must serialize use, including teardown.
+- `LocalSlab` stores a generation and free-list link in eight bytes per slot after the payload. A live word matches the full handle because its low half links to its own index. A free word points elsewhere or to the end marker. A high-water mark excludes untouched slots and resets on close. This keeps slot metadata outside the Go heap on Unix. The owning worker must serialize use, including teardown.
 - `Slab`: fixed-slot allocator over a single anonymous `mmap` block with 8-byte aligned slots, 64-bit generation-tagged `SlabHandle`, optional mutex (`threadSafe`), and poison-on-free.
 - `TieredSlab`: sorted array of `Slab` tiers returning value-type `SlabLease`. Allocation falls through exact-fit tier -> larger tier -> anonymous `mmap` spill -> Go-heap fallback. `AcquireTier` strictly restricts allocation to a single tier.
 - `ByteVec`: pointer-free packed byte vector (`data []byte` + `offs []uint32`, `len(items)+1` boundaries). Backed by `*Allocator` via `Lease` when non-nil, or Go heap when nil.
