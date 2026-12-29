@@ -254,7 +254,8 @@ Other producers reserve a lane and publish an atomic word beside the mask.
 A nonzero generation identifies a single handle. A small positive value
 identifies the length of a copied batch. Single returns leave the batch
 arrays untouched. If just the inline slot is present, the owner can release
-that reservation immediately after copying the handle. For other lanes an
-atomic exchange takes the published word and skips unpublished lanes. Batch
-reservations remain held until all reads of the batch complete. Shutdown
+that reservation immediately after copying the handle. For other lanes
+the owner loads the publication, skips unfinished entries and resets each
+consumed word before releasing its reservation. Batch reservations stay
+held until all reads of the batch complete. Shutdown
 can change the state to closed only while the whole word is empty.

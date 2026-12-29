@@ -33,6 +33,7 @@ type ReturnQueue struct {
 func (q *ReturnQueue) bind(id uint8) bool {
 	return q.upper.CompareAndSwap(0, uint32(id)<<24|(NumSizeClasses<<20-1))
 }
+
 func (q *ReturnQueue) shutdown() bool { return q.state.CompareAndSwap(0, queueClosed) }
 
 func validReturn(h WorkerHandle, upper uint32) bool {
@@ -62,18 +63,19 @@ func (q *ReturnQueue) SubmitOne(h WorkerHandle) error {
 		if state == queueClosed {
 			return ErrClosed
 		}
-		claim := msg
-		if state&inlineBit != 0 {
-			free := ^state & reservedMask
-			if free == 0 {
-				return ErrReturnsFull
+		if state&inlineBit == 0 {
+			if q.state.CompareAndSwap(state, state|msg) {
+				return nil
 			}
-			claim = free & -free // isolate the lowest available reservation
+			continue
 		}
-		if q.state.CompareAndSwap(state, state|claim) {
-			if state&inlineBit != 0 {
-				q.ready[bits.TrailingZeros64(claim)].Store(uint64(h))
-			}
+		available := ^state & reservedMask
+		if available == 0 {
+			return ErrReturnsFull
+		}
+		i := bits.TrailingZeros64(available)
+		if q.state.CompareAndSwap(state, state|1<<i) {
+			q.ready[i].Store(uint64(h))
 			return nil
 		}
 	}
@@ -84,15 +86,11 @@ func (q *ReturnQueue) SubmitOne(h WorkerHandle) error {
 // Generations are checked by Drain. ErrReturnsFull leaves ownership with
 // the sender. Submissions are unordered and never wait for the owner.
 func (q *ReturnQueue) Submit(handles []WorkerHandle) error {
-	if len(handles) == 1 {
-		return q.SubmitOne(handles[0])
-	}
-	return q.submitBatch(handles)
-}
-
-func (q *ReturnQueue) submitBatch(handles []WorkerHandle) error {
 	if q == nil {
 		return ErrClosed
+	}
+	if len(handles) == 1 {
+		return q.SubmitOne(handles[0])
 	}
 	if len(handles) == 0 || len(handles) > ReturnBatchSize {
 		return ErrInvalidSize
@@ -163,9 +161,9 @@ func (w *Worker) Drain() (int, error) {
 	for pending != 0 {
 		i := bits.TrailingZeros64(pending)
 		pending &= pending - 1
-		// Taking the word also resets publication. The reservation stays
-		// set while we read any batch data, so its storage cannot be reused.
-		word := q.ready[i].Swap(0)
+		// Only the owner clears a publication. Its reservation stays set
+		// until the entire batch has been consumed, so no exchange is needed.
+		word := q.ready[i].Load()
 		if word == 0 {
 			continue // producer has reserved the lane but has not published it
 		}
@@ -184,6 +182,7 @@ func (w *Worker) Drain() (int, error) {
 				}
 			}
 		}
+		q.ready[i].Store(0)
 		clearMask |= 1 << i
 	}
 	// Keep reservations until all reads finish. A concurrent submission
