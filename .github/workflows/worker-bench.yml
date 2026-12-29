@@ -90,6 +90,15 @@ jobs:
               print(f'footprint {rev} idle={idle():.1%}')
               subprocess.run(['./'+rev+'.test','-test.run=^$','-test.cpu=16',
                               '-test.benchtime=1x','-test.bench=^BenchmarkWorker(Footprint|ControlBytes)$'], check=True)
+          # Single-buffer handoffs and completed jobs have much higher
+          # variance than the isolated queue. Keep a longer four-CPU
+          # sample separate from the main sweep for both architectures.
+          focus = '^BenchmarkWorkerHandoff$/^count=1$/^batched=true$|^BenchmarkWorkerCompletion$/^count=32$'
+          for pair in range(8):
+              for rev in (('head','base') if pair%2 == 0 else ('base','head')):
+                  print(f'focus={pair+1} {rev} idle={idle():.1%}')
+                  subprocess.run(['./'+rev+'.test','-test.run=^$','-test.cpu=4',
+                                  '-test.benchtime=1s','-test.benchmem','-test.bench='+focus], check=True)
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               print('### Median timings\n\n|Benchmark|Unit|Base|Head|\n|---|---|---:|---:|',file=summary)
               for case, unit in sorted({k[:2] for k in results}):

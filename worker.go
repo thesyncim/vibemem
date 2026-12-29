@@ -519,11 +519,18 @@ func (w *Worker) Reissue(h WorkerHandle) (WorkerHandle, []byte, error) {
 	if w == nil || w.shift == 0 {
 		return 0, nil, ErrClosed
 	}
-	b, slot := w.slot(h)
-	info := liveSlot(slot, h)
-	if info == 0 {
+	b := &w.classes[uint64(h)>>20&15]
+	i := uint32(h) - b.prefix
+	if i >= b.limit {
 		return 0, nil, ErrStaleHandle
 	}
+	off := int(b.meta) + (int(i) << w.shift)
+	slot := w.meta[off:]
+	word := binary.LittleEndian.Uint64(slot)
+	if !workerMatches(word, h) {
+		return 0, nil, ErrStaleHandle
+	}
+	info := uint32(word) &^ workerLive
 	if w.shift == 4 {
 		w.observe(slot)
 		binary.LittleEndian.PutUint32(slot[8:], w.epoch)
@@ -532,11 +539,13 @@ func (w *Worker) Reissue(h WorkerHandle) (WorkerHandle, []byte, error) {
 		w.poison(h, b, info)
 	}
 	gen := nextWorkerGeneration(h)
-	binary.LittleEndian.PutUint32(slot[4:], uint32(gen>>32))
+	// Match the width of future validation loads. A partial write to
+	// the high four bytes can stall a subsequent eight-byte read.
+	binary.LittleEndian.PutUint64(slot, gen|uint64(uint32(word)))
 	w.allocs++
 	w.frees++
 	entry := &w.blocks[info>>workerSizeBits]
-	start := int(uint32(h)&(workerSlots-1))*b.stride + entry.bias
+	start := int(i)*b.stride + entry.bias
 	end := start + int(info&workerSizeMask)
 	return WorkerHandle(gen | uint64(uint32(h))), entry.data[start:end:end], nil
 }

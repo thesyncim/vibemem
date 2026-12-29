@@ -46,37 +46,35 @@ func (q *ReturnQueue) SubmitOne(h WorkerHandle) error {
 	if q == nil {
 		return ErrClosed
 	}
+	state := q.state.Load()
 	upper := q.upper.Load()
-	if upper == 0 {
+	if upper == 0 || state == queueClosed {
 		return ErrClosed
 	}
 	if !validReturn(h, upper) {
-		if q.state.Load() == queueClosed {
-			return ErrClosed
-		}
 		return ErrStaleHandle
 	}
 	// Keep the generation in place. Move the class and slot into bits 8..31.
 	msg := uint64(h)&workerGenMask | uint64(uint32(h)<<8) | inlineBit
 	for {
-		state := q.state.Load()
-		if state == queueClosed {
-			return ErrClosed
-		}
 		if state&inlineBit == 0 {
 			if q.state.CompareAndSwap(state, state|msg) {
 				return nil
 			}
-			continue
+		} else {
+			free := ^state & reservedMask
+			if free == 0 {
+				return ErrReturnsFull
+			}
+			claim := free & -free
+			if q.state.CompareAndSwap(state, state|claim) {
+				q.ready[bits.TrailingZeros64(claim)].Store(uint64(h))
+				return nil
+			}
 		}
-		available := ^state & reservedMask
-		if available == 0 {
-			return ErrReturnsFull
-		}
-		i := bits.TrailingZeros64(available)
-		if q.state.CompareAndSwap(state, state|1<<i) {
-			q.ready[i].Store(uint64(h))
-			return nil
+		state = q.state.Load()
+		if state == queueClosed {
+			return ErrClosed
 		}
 	}
 }
