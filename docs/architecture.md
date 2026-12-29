@@ -39,12 +39,15 @@ Each `extent` maintains:
 
 - `data []byte` — backing anonymous `mmap` mapping (contains no Go pointers, invisible to GC).
 - `free []uint16` — LIFO stack of free slot indices.
-- `freeBits []uint64` — exact 1-bit-per-slot free bitmap (`1` = free, `0` = live).
 - `gens []uint32` — monotonic 25-bit generation counter per slot (range `1..33,554,431`; wraps past `0`).
-- `reqSizes []uint32` — exact requested byte length per slot so `Bytes(h)` returns the clipped slice and `Stats().LiveBytes` stays byte-exact on `Free`.
+- `reqSizes []uint32` — zero for free slots and exact requested byte length for occupied slots so `Bytes(h)` returns the clipped slice and `Stats().LiveBytes` stays byte-exact on `Free`.
 - `partPos uint16` records the position in the bin’s partial list while the extent has both live and free slots. Under the bin lock, removing an emptying extent moves the last entry into the gap and updates its position in constant time.
 
+When several extents have room, allocation samples the two ends of the partial list and uses the fuller one. This can let short-lived extents drain without moving live buffers. It cannot compact existing handles or eliminate size-class rounding.
+
 ## Extent Decay and RSS Reclamation
+
+Unmapped descriptors retain no payload. For rapid remaps, each bin caches the slot tables of its most recently released descriptor, or up to eight descriptors for classes with at most 128 slots per extent. These pointer-free arrays occupy Go heap memory and are excluded from `MappedBytes`. Both `Purge` and `Close` drop the spare arrays.
 
 When the last live slot in an extent is freed (`ext.live == 0`):
 
@@ -114,6 +117,7 @@ On Unix builds with `-tags memguard` (`memguard_unix.go`), `Allocator` routes ev
 
 ## Auxiliary Components (root package `vibemem`)
 
+- `LocalSlab` stores a generation and free-list link in eight bytes per slot after the payload. Live slots link to themselves. A high-water mark lets untouched slots stay uninitialized. This keeps slot metadata outside the Go heap on Unix. The owning worker must serialize use, including teardown.
 - `Slab`: fixed-slot allocator over a single anonymous `mmap` block with 8-byte aligned slots, 64-bit generation-tagged `SlabHandle`, optional mutex (`threadSafe`), and poison-on-free.
 - `TieredSlab`: sorted array of `Slab` tiers returning value-type `SlabLease`. Allocation falls through exact-fit tier -> larger tier -> anonymous `mmap` spill -> Go-heap fallback. `AcquireTier` strictly restricts allocation to a single tier.
 - `ByteVec`: pointer-free packed byte vector (`data []byte` + `offs []uint32`, `len(items)+1` boundaries). Backed by `*Allocator` via `Lease` when non-nil, or Go heap when nil.

@@ -92,6 +92,26 @@ Safe for concurrent use across all methods. Callers must not retain or access sl
 | `QuarantinedCount` | `uint64` | Quarantined `PROT_NONE` mappings under `-tags memguard`. |
 | `QuarantinedBytes` | `uint64` | Total bytes held in `memguard` quarantine. |
 
+## `LocalSlab`
+
+Use one zero-value `LocalSlab` per worker for fixed-size buffers. Call `Init(slotSize, capacity)` once. Never copy an initialized slab or share access across workers. `Alloc`, `Bytes`, `Free`, `LiveSlots`, `CapBytes` and `Close` follow the signatures below. Exhaustion returns false without spilling. Handles belong to their original slab. A slice expires on free or close.
+
+```go
+var pages vibemem.LocalSlab
+if err := pages.Init(4096, 64); err != nil {
+    return err
+}
+defer pages.Close()
+h, page, ok := pages.Alloc()
+if !ok {
+    return errors.New("page pool exhausted")
+}
+page[0] = 1
+return pages.Free(h)
+```
+
+Both slab types include eight bytes per slot for metadata in the mapping. `CapBytes` reports the whole mapping including page rounding. Non-Unix systems use a Go slice as backing storage.
+
 ## `Slab`
 
 Fixed-slot allocator over a single anonymous `mmap` block. `slotSize` is rounded up to 8-byte alignment. Safe for concurrent use only when `threadSafe == true`.
@@ -346,7 +366,12 @@ Zero CGO, zero `"unsafe"`, standard library only.
   - `func DefaultCodec() PageCodec` — CRC32C-authenticated 40-byte header + 4-byte trailer storing the full 16-byte `StoreID`.
   - `func CompareRecord(a, b Record) int`
   - `func EncodeRunPage(...) ([]byte, error)` / `OpenRunPage(...) (RunPageView, error)`
-  - `func NewRunBuilder(...) (*RunBuilder, error)` / `NewStreamingRunBuilder(...) (*RunBuilder, error)` (`Add`, `Finish`)
-  - `func NewRunSet(...) (*RunSet, error)` (`Add`, `Finish`)
+  - `func NewRunBuilder(...) (*RunBuilder, error)` / `NewStreamingRunBuilder(...) (*RunBuilder, error)` (`Add`, `Finish`, `FinishReuse`)
+  - `func NewRunSet(...) (*RunSet, error)` (`Add`, `Finish`, `FinishReuse`)
   - `func MergePair(...) (Region, error)` / `MergeRuns(...) (Region, error)`
   - `func ForEachMerged(...) error` — ordered streaming consumer verifying contiguity, ordinals, and strict ascending order.
+
+
+### Repeated streaming merges
+
+Flush the streaming builder with `builder.Finish()` before calling `set.FinishReuse()`. The latter empties the ladder on success and retains one merge workspace. Reuse the same builder, set and staging pool for the next batch once consumers have finished with the previous output. Call `set.Finish()` on the empty ladder to drop scratch. A rejected merge preserves the ladder for retry. The sink owns any pages already staged and must handle abandoned output.

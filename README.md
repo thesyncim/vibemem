@@ -21,7 +21,7 @@ A pure-Go, zero-CGO off-heap memory management suite modeled on `jemalloc`, with
 
 | Package | `unsafe` | Purpose |
 | --- | --- | --- |
-| `github.com/thesyncim/vibemem` | None | Sharded `jemalloc`-style off-heap allocator (`Allocator`, `Lease`, `Handle`, `Slab`, `TieredSlab`, `ByteVec`) |
+| `github.com/thesyncim/vibemem` | None | Sharded `jemalloc`-style off-heap allocator (`Allocator`, `Lease`, `Handle`, `LocalSlab`, `Slab`, `TieredSlab`, `ByteVec`) |
 | `github.com/thesyncim/vibemem/memlife` | None | Tag-based lifecycle/leak tracking, `Backend`/`Arena`/`Region`, `VibeMemBackend`, `MmapBackend`, `HeapBackend`, `OffHeapSlab`, `TieredSlab`, `ByteVec`, `Pool`/`BytePool` |
 | `github.com/thesyncim/vibemem/spill` | 2 Unix files | Unlinked scratch `File` with `mmap`-backed `Log`, `Array`, `Index`, and unmapped `Scratch` (zero-page retired address pool) |
 | `github.com/thesyncim/vibemem/scratchlease` | None | Bounded, single-owner scratch buffer pools: `Pool[T]` (8 cache-line-padded atomic slots), `Elastic[T]` (up to 64 stacked buffers), and `WithFirst[T]` (inline + elastic spare) |
@@ -38,6 +38,7 @@ A pure-Go, zero-CGO off-heap memory management suite modeled on `jemalloc`, with
 | `Allocator` | Sharded `jemalloc`-style allocator (32 cache-line-padded shards, 15 segregated classes 64 B..1 MiB, direct-`mmap` for > 1 MiB) |
 | `Lease` | Value-type RAII handle returned by `Acquire` / `AcquireWithShard` (idempotent `Release()`, `0 B/op, 0 allocs/op`) |
 | `Handle` | 64-bit generation-tagged handle (`gen \| class \| shard \| extent \| slot`; `0` always invalid) |
+| [`LocalSlab`](docs/api.md#localslab) | One worker per slab. On Unix both payload and slot metadata live in the mapping. No locks in allocation or free. |
 | `Slab` | Fixed-slot off-heap slab (optional mutex for single-owner or concurrent use) |
 | `TieredSlab` | Sorted size-classed `Slab` tiers with anonymous `mmap` spill and Go-heap fallback |
 | `ByteVec` | Pointer-free packed byte vector backed optionally by `*Allocator` |
