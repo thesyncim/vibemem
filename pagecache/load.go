@@ -3,6 +3,7 @@ package pagecache
 import (
 	"fmt"
 	"io"
+	"runtime"
 	"sync"
 )
 
@@ -297,9 +298,212 @@ func (c *Cache) popPrefetch(multiConsumer bool) (Key, bool) {
 	}
 }
 
+func (c *Cache) initReadBackend() error {
+	if c.options.AsyncReader != nil {
+		initialized := make(chan error)
+		c.workers.Add(1)
+		go c.runNativePrefetch(initialized)
+		if err := <-initialized; err == nil {
+			return nil
+		} else {
+			c.workers.Wait()
+			if c.options.RequireAsyncReader {
+				return err
+			}
+		}
+	}
+	c.readBackend.Store(uint32(BackendPortable))
+	return nil
+}
+
+type asyncPrefetchLoad struct {
+	key   Key
+	frame int
+	done  bool
+}
+
+func (c *Cache) runNativePrefetch(initialized chan<- error) {
+	defer c.workers.Done()
+	runtime.LockOSThread()
+	reader := c.options.AsyncReader
+	if err := reader.Open(c.arena, c.options.ReadQueueDepth); err != nil {
+		_ = reader.Close()
+		runtime.UnlockOSThread()
+		initialized <- err
+		return
+	}
+	c.initPrefetch()
+	c.readBackend.Store(uint32(BackendNative))
+	initialized <- nil
+
+	loads := make([]asyncPrefetchLoad, c.options.ReadQueueDepth)
+	for {
+		key, ok := c.popPrefetch(false)
+		if !ok {
+			_ = reader.Close()
+			runtime.UnlockOSThread()
+			return
+		}
+		count, prepErr := c.prepareNativePrefetch(reader, loads, 0, key)
+		for prepErr == nil && count < len(loads) {
+			next, open := c.tryPopPrefetch()
+			if !open {
+				break
+			}
+			count, prepErr = c.prepareNativePrefetch(reader, loads, count, next)
+		}
+		if count == 0 {
+			continue
+		}
+		if prepErr == nil {
+			prepErr = reader.SubmitAndWait(uint32(count))
+		}
+		if prepErr == nil {
+			c.recordAsyncReadBatch(count)
+			prepErr = c.completeNativePrefetch(reader, loads[:count])
+		}
+		if prepErr != nil {
+			_ = reader.Close()
+			for i := range count {
+				if !loads[i].done {
+					c.completePrefetch(loads[i], 0, prepErr)
+				}
+				loads[i] = asyncPrefetchLoad{}
+			}
+			c.readBackend.Store(uint32(BackendPortable))
+			runtime.UnlockOSThread()
+			c.runPortablePrefetch(false)
+			return
+		}
+		clear(loads[:count])
+	}
+}
+
+func (c *Cache) prepareNativePrefetch(
+	reader AsyncReader,
+	loads []asyncPrefetchLoad,
+	count int,
+	key Key,
+) (int, error) {
+	load, ok := c.beginPrefetch(key)
+	if !ok {
+		return count, nil
+	}
+	loads[count] = load
+	arenaOffset := load.frame * c.options.PageSize
+	if err := reader.PrepareRead(arenaOffset, int(key.Length), int64(key.Offset), uint64(count)); err != nil {
+		return count + 1, err
+	}
+	return count + 1, nil
+}
+
+func (c *Cache) beginPrefetch(key Key) (asyncPrefetchLoad, bool) {
+	if err := c.validateKey(key); err != nil {
+		return asyncPrefetchLoad{}, false
+	}
+	hash := keyHash(key)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing.Load() || c.closed {
+		return asyncPrefetchLoad{}, false
+	}
+	if _, ok := c.lookupLocked(hash, key); ok {
+		return asyncPrefetchLoad{}, false
+	}
+	reservedSpan := int(key.Length) / c.options.PageSize
+	index, ok := c.reserveLocked(reservedSpan)
+	if !ok {
+		c.prefetchDropped++
+		return asyncPrefetchLoad{}, false
+	}
+	c.cacheMisses++
+	frame := c.frameAt(index)
+	frame.lock.Lock()
+	c.beginExtentLocked(index, reservedSpan, key, hash)
+	frame.flags.Or(frameFlagPrefetched)
+	c.activeLoads++
+	frame.lock.Unlock()
+	return asyncPrefetchLoad{key: key, frame: index}, true
+}
+
+func (c *Cache) completeNativePrefetch(reader AsyncReader, loads []asyncPrefetchLoad) error {
+	completions, err := reader.PopBatch(uint32(len(loads)))
+	if err != nil {
+		return err
+	}
+	if len(completions) != len(loads) {
+		return fmt.Errorf("%w: async completion count %d != %d", ErrInvalidRef, len(completions), len(loads))
+	}
+	for _, comp := range completions {
+		if comp.UserData >= uint64(len(loads)) {
+			return fmt.Errorf("%w: async completion userdata out of range", ErrInvalidRef)
+		}
+		load := &loads[int(comp.UserData)]
+		if load.done {
+			return fmt.Errorf("%w: duplicate async completion", ErrInvalidRef)
+		}
+		load.done = true
+		readErr := comp.Err
+		n := 0
+		if readErr == nil {
+			n = comp.Bytes
+			if n != int(load.key.Length) {
+				readErr = io.ErrUnexpectedEOF
+			}
+		}
+		c.completePrefetch(*load, n, readErr)
+	}
+	return nil
+}
+
+func (c *Cache) completePrefetch(load asyncPrefetchLoad, n int, readErr error) {
+	var payloadLen int
+	if readErr == nil {
+		payloadLen, readErr = c.validatePageBytes(load.key, c.extentBytes(load.frame, load.key.Length))
+	}
+	c.mu.Lock()
+	c.pageReads++
+	if n > 0 {
+		c.readBytes += uint64(n)
+	}
+	c.activeLoads--
+	frame := c.frameAt(load.frame)
+	frame.lock.Lock()
+	if frame.state.Load() != frameLoading || frame.loadKey() != load.key {
+		c.readErrors++
+		frame.lock.Unlock()
+		c.cond.Broadcast()
+		c.mu.Unlock()
+		return
+	}
+	if readErr == nil {
+		frame.payloadLength = uint32(payloadLen)
+		frame.state.Store(frameReady)
+	} else {
+		c.readErrors++
+		for !c.resetExtentLocked(load.frame) {
+		}
+	}
+	frame.lock.Unlock()
+	c.cond.Broadcast()
+	c.mu.Unlock()
+}
+
+func (c *Cache) recordAsyncReadBatch(count int) {
+	c.mu.Lock()
+	c.asyncReadBatches++
+	if uint32(count) > c.largestReadBatch {
+		c.largestReadBatch = uint32(count)
+	}
+	c.mu.Unlock()
+}
+
 func (c *Cache) runPrefetch() {
 	defer c.workers.Done()
-	multi := c.options.ReadConcurrency > 1
+	c.runPortablePrefetch(c.options.ReadConcurrency > 1)
+}
+
+func (c *Cache) runPortablePrefetch(multi bool) {
 	for {
 		key, ok := c.popPrefetch(multi)
 		if !ok {

@@ -93,6 +93,37 @@ func (h *FrameHint) Reset() {
 	}
 }
 
+// ReadBackend identifies the active speculative-read engine.
+type ReadBackend uint32
+
+const (
+	// BackendPortable uses standard positional io.ReaderAt prefetch workers.
+	BackendPortable ReadBackend = iota
+	// BackendNative uses the caller-supplied AsyncReader prefetch worker.
+	BackendNative
+)
+
+// AsyncCompletion reports the outcome of one submitted asynchronous read.
+type AsyncCompletion struct {
+	UserData uint64
+	Bytes    int
+	Err      error
+}
+
+// AsyncReader is an optional caller-supplied asynchronous batch reader (for
+// example backed by io_uring) that reads directly into the cache's arena.
+// Open is called once on a dedicated OS-locked prefetch worker goroutine with
+// the backing arena and queueDepth. Close is always called before the worker
+// exits or falls back to portable io.ReaderAt reads, so any in-flight kernel
+// references to the arena are drained before frames are reset.
+type AsyncReader interface {
+	Open(arena []byte, queueDepth int) error
+	PrepareRead(arenaOffset, length int, fileOffset int64, userData uint64) error
+	SubmitAndWait(count uint32) error
+	PopBatch(max uint32) ([]AsyncCompletion, error)
+	Close() error
+}
+
 // Options configures a Cache's residency budget, framing validation, and
 // prefetch bounds.
 type Options struct {
@@ -111,19 +142,35 @@ type Options struct {
 	// ReadConcurrency is the fixed number of portable prefetch workers. Zero
 	// selects 4.
 	ReadConcurrency int
+	// ReadQueueDepth bounds one native asynchronous submission batch. Zero
+	// selects PrefetchQueue.
+	ReadQueueDepth int
+	// AsyncReader optionally supplies a native batch prefetch backend (for
+	// example io_uring) without coupling pagecache to a platform ring package.
+	AsyncReader AsyncReader
+	// RequireAsyncReader fails New when AsyncReader.Open fails instead of
+	// falling back to portable io.ReaderAt prefetch workers.
+	RequireAsyncReader bool
 	// SingleQuantumKind optionally names a Kind counted separately in
 	// DirtyPlacement.UnfencedValuePages when placed in a single-quantum slot.
 	SingleQuantumKind uint16
 	// ValidateKey optionally rejects invalid keys before any I/O or lookup.
 	// When nil, any power-of-two/aligned extent in [PageSize, MaxPageSize] is accepted.
 	ValidateKey func(Key) bool
-	// ValidateLoaded optionally validates a loaded or staged page buffer and
-	// returns its logical payload length starting at PayloadOffset. When nil,
-	// the entire page (minus PayloadOffset) is exposed as the payload.
+	// ValidateLoaded optionally validates a loaded or staged page buffer (for
+	// example verifying a checksummed header once without rehashing) and
+	// returns its logical payload length starting at PayloadOffset.
 	ValidateLoaded func(key Key, page []byte) (payloadLen int, err error)
+	// Validate optionally validates a raw page buffer when ValidateLoaded is
+	// nil. When both are nil, the entire page (minus PayloadOffset) is exposed
+	// as the payload.
+	Validate func(key Key, page []byte) error
 	// PayloadOffset optionally sets the payload start offset inside a leased
 	// page for Lease.Payload. Zero starts at byte 0.
 	PayloadOffset int
+	// TrailerSize reserves trailing bytes protected from in-place edits in
+	// ReplaceLeasedCanonicalDirty (for example a page checksum trailer).
+	TrailerSize int
 	// ArenaPool overrides arenapool.Default when non-nil.
 	ArenaPool *arenapool.Pool
 }
@@ -158,12 +205,16 @@ func (o Options) normalized() (Options, int, error) {
 	if o.ReadConcurrency == 0 {
 		o.ReadConcurrency = defaultReadConcurrency
 	}
-	if o.PrefetchQueue < 1 || o.PrefetchQueue > maxQueueDepth ||
-		o.ReadConcurrency < 1 || o.ReadConcurrency > maxQueueDepth {
-		return Options{}, 0, fmt.Errorf("%w: prefetch queue or read concurrency out of bounds", ErrInvalidRef)
+	if o.ReadQueueDepth == 0 {
+		o.ReadQueueDepth = o.PrefetchQueue
 	}
-	if o.PayloadOffset < 0 || o.PayloadOffset > o.PageSize {
-		return Options{}, 0, fmt.Errorf("%w: payload offset %d", ErrInvalidRef, o.PayloadOffset)
+	if o.PrefetchQueue < 1 || o.PrefetchQueue > maxQueueDepth ||
+		o.ReadConcurrency < 1 || o.ReadConcurrency > maxQueueDepth ||
+		o.ReadQueueDepth < 1 || o.ReadQueueDepth > maxQueueDepth {
+		return Options{}, 0, fmt.Errorf("%w: prefetch queue, read concurrency, or read queue depth out of bounds", ErrInvalidRef)
+	}
+	if o.PayloadOffset < 0 || o.TrailerSize < 0 || o.PayloadOffset+o.TrailerSize > o.PageSize {
+		return Options{}, 0, fmt.Errorf("%w: payload/trailer offset out of bounds", ErrInvalidRef)
 	}
 	o.ResidentBytes = slots64 * int64(o.PageSize)
 	return o, int(slots64), nil
@@ -241,34 +292,36 @@ type frameControl struct {
 
 // Stats is a point-in-time accounting snapshot for a Cache.
 type Stats struct {
-	CapacityBytes   uint64
-	ResidentBytes   uint64
-	ReservedBytes   uint64
-	FrameSize       uint32
-	Frames          uint32
-	ReadyFrames     uint32
-	LoadingFrames   uint32
-	PinnedFrames    uint32
-	Pins            uint64
-	Hits            uint64
-	Misses          uint64
-	Coalesced       uint64
-	ReadErrors      uint64
-	Prefetches      uint64
-	PinnedPages     uint64
-	DirtyBytes      uint64
-	PageReads       uint64
-	ReadBytes       uint64
-	PrefetchHits    uint64
-	Evictions       uint64
-	PrefetchQueued  uint64
-	PrefetchDropped uint64
-	CrossClassTakes uint64
-	QueueDepth      uint64
-	S3Promotions    uint64
-	S3GhostHits     uint64
-	S3SmallEvicts   uint64
-	S3MainEvicts    uint64
+	CapacityBytes    uint64
+	ResidentBytes    uint64
+	ReservedBytes    uint64
+	FrameSize        uint32
+	Frames           uint32
+	ReadyFrames      uint32
+	LoadingFrames    uint32
+	PinnedFrames     uint32
+	Pins             uint64
+	Hits             uint64
+	Misses           uint64
+	Coalesced        uint64
+	ReadErrors       uint64
+	Prefetches       uint64
+	PinnedPages      uint64
+	DirtyBytes       uint64
+	PageReads        uint64
+	ReadBytes        uint64
+	PrefetchHits     uint64
+	Evictions        uint64
+	PrefetchQueued   uint64
+	PrefetchDropped  uint64
+	CrossClassTakes  uint64
+	QueueDepth       uint64
+	AsyncReadBatches uint64
+	LargestReadBatch uint32
+	S3Promotions     uint64
+	S3GhostHits      uint64
+	S3SmallEvicts    uint64
+	S3MainEvicts     uint64
 }
 
 // Cache is a fixed-budget, concurrent buffer pool backed by anonymous mmap on
@@ -326,6 +379,9 @@ type Cache struct {
 	evictions          uint64
 	prefetchQueued     uint64
 	prefetchDropped    uint64
+	asyncReadBatches   uint64
+	largestReadBatch   uint32
+	readBackend        atomic.Uint32
 	prefetch           *keyRing
 	prefetchWake       chan struct{}
 	prefetchStop       chan struct{}
@@ -370,6 +426,10 @@ func New(reader io.ReaderAt, opts Options) (*Cache, error) {
 	c.initDirectory(slotCount, zoneSlots)
 	c.resetOpenZonesLocked()
 	c.cond.L = &c.mu
+	if err := c.initReadBackend(); err != nil {
+		_ = pool.Release(arena)
+		return nil, err
+	}
 	return c, nil
 }
 
@@ -545,6 +605,56 @@ func (c *Cache) validateKey(key Key) error {
 	return nil
 }
 
+// ReservationBytes returns the cache bytes required to admit an extent of
+// length bytes without acquiring any lock or allocating. It returns zero when
+// length is not a quantum-aligned extent within [PageSize, MaxPageSize].
+func (c *Cache) ReservationBytes(length uint32) uint64 {
+	if c == nil {
+		return 0
+	}
+	quantum := uint64(c.options.PageSize)
+	logical := uint64(length)
+	if logical < quantum || logical > uint64(c.options.MaxPageSize) || logical%quantum != 0 {
+		return 0
+	}
+	return logical
+}
+
+// Invalidate removes one clean, unpinned admitted frame for key. Loading,
+// dirty, reader-pinned, or write-pinned frames remain in place and return false.
+func (c *Cache) Invalidate(key Key) bool {
+	if c == nil {
+		return false
+	}
+	if err := c.validateKey(key); err != nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	index, ok := c.lookupLocked(keyHash(key), key)
+	if !ok {
+		return false
+	}
+	frame := c.frameAt(index)
+	frame.lock.Lock()
+	defer frame.lock.Unlock()
+	c.drainFramePins(index, frame)
+	if frame.state.Load() == frameLoading || frame.dirty != 0 ||
+		c.framePinned(index, frame) || frame.flags.Load()&frameFlagWritePinned != 0 {
+		return false
+	}
+	return c.resetExtentLocked(index)
+}
+
+// ReadBackend reports the active speculative-read backend without locking or
+// performing I/O.
+func (c *Cache) ReadBackend() ReadBackend {
+	if c == nil {
+		return BackendPortable
+	}
+	return ReadBackend(c.readBackend.Load())
+}
+
 // Stats returns a consistent point-in-time snapshot of cache counters.
 func (c *Cache) Stats() Stats {
 	if c == nil {
@@ -560,24 +670,26 @@ func (c *Cache) Stats() Stats {
 		queueDepth = uint64(c.prefetch.Len())
 	}
 	stats := Stats{
-		CapacityBytes:   uint64(c.frameCount) * uint64(c.options.PageSize),
-		FrameSize:       uint32(c.options.PageSize),
-		Frames:          uint32(c.frameCount),
-		Misses:          c.cacheMisses,
-		Coalesced:       c.coalesced,
-		ReadErrors:      c.readErrors,
-		PageReads:       c.pageReads,
-		ReadBytes:       c.readBytes,
-		PrefetchHits:    c.prefetchHits.Load(),
-		Evictions:       c.evictions,
-		PrefetchQueued:  c.prefetchQueued,
-		PrefetchDropped: c.prefetchDropped,
-		CrossClassTakes: c.blocks.crossClassTakes,
-		QueueDepth:      queueDepth,
-		S3Promotions:    c.s3.promotions,
-		S3GhostHits:     c.s3.ghostHits,
-		S3SmallEvicts:   c.s3.smallEvicts,
-		S3MainEvicts:    c.s3.mainEvicts,
+		CapacityBytes:    uint64(c.frameCount) * uint64(c.options.PageSize),
+		FrameSize:        uint32(c.options.PageSize),
+		Frames:           uint32(c.frameCount),
+		Misses:           c.cacheMisses,
+		Coalesced:        c.coalesced,
+		ReadErrors:       c.readErrors,
+		PageReads:        c.pageReads,
+		ReadBytes:        c.readBytes,
+		PrefetchHits:     c.prefetchHits.Load(),
+		Evictions:        c.evictions,
+		PrefetchQueued:   c.prefetchQueued,
+		PrefetchDropped:  c.prefetchDropped,
+		CrossClassTakes:  c.blocks.crossClassTakes,
+		QueueDepth:       queueDepth,
+		AsyncReadBatches: c.asyncReadBatches,
+		LargestReadBatch: c.largestReadBatch,
+		S3Promotions:     c.s3.promotions,
+		S3GhostHits:      c.s3.ghostHits,
+		S3SmallEvicts:    c.s3.smallEvicts,
+		S3MainEvicts:     c.s3.mainEvicts,
 	}
 	for i := range c.frameHigh {
 		frame := c.residentFrame(i)

@@ -5,6 +5,70 @@ import (
 	"fmt"
 )
 
+// ReplaceLeasedCanonicalDirty edits one exclusively owned, write-pinned
+// resident page in place while preserving the immutable identity contract
+// (from == to) and protecting Options.TrailerSize trailing bytes from edits.
+// It marks the frame as needing resealing and clears its checked flag.
+func (c *Cache) ReplaceLeasedCanonicalDirty(
+	lease *Lease,
+	from, to Key,
+	valueOffset uint32,
+	before, after []byte,
+	dirtyGeneration uint64,
+) (previousDirty uint64, err error) {
+	if c == nil || lease == nil || lease.cache != c ||
+		len(before) == 0 || len(before) != len(after) {
+		return 0, ErrCanonicalBusy
+	}
+	if err := c.validateKey(from); err != nil {
+		return 0, err
+	}
+	end := uint64(valueOffset) + uint64(len(after))
+	if from != to || dirtyGeneration < to.Generation ||
+		end > uint64(from.Length)-uint64(c.options.TrailerSize) {
+		return 0, fmt.Errorf("%w: canonical replacement shape", ErrInvalidRef)
+	}
+	return c.ReplaceLeasedDirty(lease, from, valueOffset, before, after, dirtyGeneration)
+}
+
+// NeedsReseal reports whether key's resident frame was mutated in place and
+// requires resealing before flushing to durable storage.
+func (c *Cache) NeedsReseal(key Key) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	index, ok := c.lookupLocked(keyHash(key), key)
+	if !ok {
+		return false
+	}
+	frame := c.frameAt(index)
+	return frame.loadKey() == key && frame.flags.Load()&frameFlagNeedsReseal != 0
+}
+
+// ClearNeedsReseal clears the reseal flag on key's resident frame after the
+// caller has resealed the page bytes.
+func (c *Cache) ClearNeedsReseal(key Key) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	index, ok := c.lookupLocked(keyHash(key), key)
+	if !ok {
+		return false
+	}
+	frame := c.frameAt(index)
+	frame.lock.Lock()
+	defer frame.lock.Unlock()
+	if frame.state.Load() != frameReady || frame.loadKey() != key {
+		return false
+	}
+	frame.flags.And(^uint32(frameFlagNeedsReseal))
+	return true
+}
+
 // ReplaceLeasedDirty edits one exclusively owned, write-pinned resident page
 // in place without copying the full extent. The caller's lease must be the
 // frame's sole reader pin. While bytes move, the frame briefly enters the

@@ -144,6 +144,8 @@ Measured in an external CGO test harness (`GOEXPERIMENT=simd`, `-count=1`) linki
 | `arenapool.BenchmarkPoolAllocateRelease-2` (4 MiB warm pool round-trip) | **172.8 µs/op** | 0 B/op | 0 allocs/op |
 | `pagecache.BenchmarkCacheHotReadParallel-2` (hinted seqlock hot hit + release) | **101.9 ns/op** | 0 B/op | 0 allocs/op |
 | `extsort.BenchmarkRunBuilderAndMerge-2` (512 records, 4 KiB CRC32C pages) | **1.037 ms/op** | 307,224 B/op | 99 allocs/op |
+| `pagecache.BenchmarkCacheV031Paths/reservation_bytes` (`-cpu=1`) | **4.160 ns/op** | 0 B/op | 0 allocs/op |
+| `pagecache.BenchmarkCacheV031Paths/acquire_release_hit` (`-cpu=1`) | **80.36 ns/op** | 0 B/op | 0 allocs/op |
 
 ### GC Impact
 

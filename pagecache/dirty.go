@@ -156,6 +156,25 @@ func (c *Cache) SealDirty(index int, key Key, dirtyGeneration uint64, payloadLen
 	return nil
 }
 
+// AdmitBufferedDirty copies src into a newly reserved dirty frame marked
+// buffered-owned and write-pinned so subsequent in-place edits via
+// ReplaceLeasedDirty / ReplaceLeasedCanonicalDirty may mutate it until
+// ReleaseWritePin or MarkUnreachable clears ownership.
+func (c *Cache) AdmitBufferedDirty(key Key, src []byte, dirtyGeneration uint64) error {
+	return c.AdmitDirty(key, src, dirtyGeneration, true)
+}
+
+// AdmitDirtyTrusted copies an already-validated src buffer into a newly
+// reserved dirty frame without rerunning ValidateLoaded or Validate. Callers
+// must pass the exact payloadLen previously verified for src[:key.Length].
+func (c *Cache) AdmitDirtyTrusted(key Key, src []byte, dirtyGeneration uint64, payloadLen int, bufferedOwned bool) error {
+	if err := c.validateKey(key); err != nil || dirtyGeneration == 0 || dirtyGeneration < key.Generation ||
+		len(src) < int(key.Length) || payloadLen < 0 || c.options.PayloadOffset+payloadLen > int(key.Length) {
+		return fmt.Errorf("%w: admit dirty arguments", ErrInvalidRef)
+	}
+	return c.admitDirtyValidated(key, src[:int(key.Length)], dirtyGeneration, payloadLen, bufferedOwned)
+}
+
 // AdmitDirty copies src into a newly reserved dirty frame (or updates an
 // existing frame if identical bytes already exist) and publishes it as ready.
 // When bufferedOwned is true, the frame stays write-pinned for in-place edits
@@ -170,6 +189,16 @@ func (c *Cache) AdmitDirty(key Key, src []byte, dirtyGeneration uint64, buffered
 	if err != nil {
 		return err
 	}
+	return c.admitDirtyValidated(key, page, dirtyGeneration, payloadLen, bufferedOwned)
+}
+
+func (c *Cache) admitDirtyValidated(
+	key Key,
+	page []byte,
+	dirtyGeneration uint64,
+	payloadLen int,
+	bufferedOwned bool,
+) error {
 	hash := keyHash(key)
 	reservedSpan := int(key.Length) / c.options.PageSize
 

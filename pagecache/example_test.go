@@ -36,3 +36,32 @@ func ExampleCache() {
 	// Output:
 	// hello pagecache
 }
+
+func ExampleCache_Invalidate() {
+	const pageSize = 4096
+	disk := make([]byte, pageSize)
+	cache, err := pagecache.New(bytes.NewReader(disk), pagecache.Options{
+		PageSize:      pageSize,
+		ResidentBytes: 4 * pageSize,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer func() {
+		if err := cache.Close(); err != nil {
+			log.Fatal(err)
+		}
+	}()
+
+	key := pagecache.Key{Offset: 0, LogicalID: 1, Generation: 1, Length: pageSize, Kind: 1}
+	lease, err := cache.Acquire(key)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(cache.ReservationBytes(pageSize), cache.Invalidate(key))
+	lease.Release()
+	fmt.Println(cache.Invalidate(key))
+	// Output:
+	// 4096 false
+	// true
+}

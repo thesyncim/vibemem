@@ -16,10 +16,15 @@ func (c *Cache) validatePageBytes(key Key, page []byte) (int, error) {
 		}
 		return n, nil
 	}
-	if len(page) < c.options.PayloadOffset {
+	if c.options.Validate != nil {
+		if err := c.options.Validate(key, page); err != nil {
+			return 0, err
+		}
+	}
+	if len(page) < c.options.PayloadOffset+c.options.TrailerSize {
 		return 0, ErrInvalidRef
 	}
-	return len(page) - c.options.PayloadOffset, nil
+	return len(page) - c.options.PayloadOffset - c.options.TrailerSize, nil
 }
 
 func (c *Cache) swapCanonicalDirty(

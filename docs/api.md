@@ -311,17 +311,21 @@ Zero CGO, zero `"unsafe"`. Backed by `arenapool`, `memlife.NewPool`, and a bound
 - Constant: `UnfencedDirtyGeneration = ^uint64(0)`.
 - `type Key struct` — `Offset`, `LogicalID`, `Generation`, `Length`, `Kind`.
 - `type FrameHint struct` — atomic frame-index hint (`Store`, `Load`, `Reset`).
-- `type Options struct` — `PageSize`, `MaxPageSize`, `ResidentBytes`, `DataStart`, `PrefetchQueue`, `ReadConcurrency`, `SingleQuantumKind`, `ValidateKey`, `ValidateLoaded`, `PayloadOffset`, `ArenaPool`.
-- `type Stats struct` — capacity, residency, pin, hit/miss/coalesce, prefetch, eviction, cross-class, and S3-FIFO counters.
+- `type ReadBackend uint32` — `BackendPortable`, `BackendNative`.
+- `type AsyncCompletion struct` — `UserData`, `Bytes`, `Err`.
+- `type AsyncReader interface` — `Open(arena []byte, queueDepth int) error`, `PrepareRead(arenaOffset, length int, fileOffset int64, userData uint64) error`, `SubmitAndWait(count uint32) error`, `PopBatch(max uint32) ([]AsyncCompletion, error)`, `Close() error`.
+- `type Options struct` — `PageSize`, `MaxPageSize`, `ResidentBytes`, `DataStart`, `PrefetchQueue`, `ReadConcurrency`, `ReadQueueDepth`, `AsyncReader`, `RequireAsyncReader`, `SingleQuantumKind`, `ValidateKey`, `ValidateLoaded`, `Validate`, `PayloadOffset`, `TrailerSize`, `ArenaPool`.
+- `type Stats struct` — capacity, residency, pin, hit/miss/coalesce, prefetch, `AsyncReadBatches`, `LargestReadBatch`, eviction, cross-class, and S3-FIFO counters.
 - `type DirtyPlacement struct` — `FreeZones`, `UnfencedExtents`, `UnfencedValuePages`.
 - `type Cache struct` — safe for concurrent use.
   - `func New(reader io.ReaderAt, opts Options) (*Cache, error)`
   - `(*Cache).Acquire(key Key) (Lease, error)` / `AcquireHinted(key Key, hint *FrameHint) (Lease, error)` / `ReadInto(key Key, dst []byte) (int, error)`
   - `(*Cache).Prefetch(keys []Key) (int, error)` — physically ordered, non-overlapping keys.
-  - `(*Cache).ReserveDirty(key Key, dirtyGeneration uint64) (int, []byte, error)` / `SealDirty` / `ReleaseDirty` / `AdmitDirty` / `ReleaseWritePin`
+  - `(*Cache).ReadBackend() ReadBackend` / `ReservationBytes(length uint32) uint64` / `Invalidate(key Key) bool`
+  - `(*Cache).ReserveDirty(key Key, dirtyGeneration uint64) (int, []byte, error)` / `SealDirty` / `ReleaseDirty` / `AdmitDirty` / `AdmitBufferedDirty` / `AdmitDirtyTrusted` / `ReleaseWritePin`
   - `(*Cache).MarkDurable(generation uint64)` / `MarkUnreachable(keys []Key)` / `DiscardDirty(generation uint64) error`
   - `(*Cache).DirtyPlacement() DirtyPlacement` / `DirtyWindow() (dirty, capacity uint64)` / `DirtyReservedBytes() uint64` / `DirtyCapacityAvailable() uint64` / `DirtyReservationRefusal(length uint32, generation uint64) error`
-  - `(*Cache).ReplaceLeasedDirty(lease *Lease, key Key, valueOffset uint32, before, after []byte, dirtyGeneration uint64) (uint64, error)`
+  - `(*Cache).ReplaceLeasedDirty(lease *Lease, key Key, valueOffset uint32, before, after []byte, dirtyGeneration uint64) (uint64, error)` / `ReplaceLeasedCanonicalDirty(lease *Lease, from, to Key, valueOffset uint32, before, after []byte, dirtyGeneration uint64) (uint64, error)` / `NeedsReseal(key Key) bool` / `ClearNeedsReseal(key Key) bool`
   - `(*Cache).ReplaceCanonicalDirty(key Key, before, after []byte, dirtyGeneration uint64) error` / `RestoreCanonicalDirty`
   - `(*Cache).ReclaimClean(targetBytes int64) int64` / `ActiveBudgetBytes() int64` / `SetActiveBudgetGrower` / `ShrinkActiveBudget` / `GrowActiveBudget`
   - `(*Cache).Stats() Stats` / `Close() error` / `CloseDiscard() error`
