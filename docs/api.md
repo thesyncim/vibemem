@@ -375,3 +375,37 @@ Zero CGO, zero `"unsafe"`, standard library only.
 ### Repeated streaming merges
 
 Flush the streaming builder with `builder.Finish()` before calling `set.FinishReuse()`. The latter empties the ladder on success and retains one merge workspace. Reuse the same builder, set and staging pool for the next batch once consumers have finished with the previous output. Call `set.Finish()` on the empty ladder to drop scratch. A rejected merge preserves the ladder for retry. The sink owns any pages already staged and must handle abandoned output.
+
+## Worker
+
+Use a zero-value Worker per event loop when you can bound the number of live
+buffers by size class. For one fixed size and local frees, LocalSlab has less
+work per operation. For concurrent allocation from the same pool use Allocator.
+See [ExampleWorker](../worker_example_test.go) for a complete lifecycle.
+
+1. Set Slots at each SizeClassIndex you need (up to 1,048,576 per class).
+   Init maps payload and slot metadata separately on Unix. Other targets use
+   heap slices. To reuse budgeted storage, pass InitRegion an exclusive region
+   of at least the sum returned by Layout. Keep its lease through Close.
+   InitRegion clears the metadata. Buffer contents can include previous data.
+2. Keep the Worker on one goroutine. Never copy an initialized Worker or queue.
+   Alloc returns ErrWorkerFull when its class is full. Drain, apply backpressure
+   or free local buffers before retrying. Stats counts pending returns as live.
+3. For remote consumers, assign unique IDs across communicating workers and
+   supply a fresh ReturnQueue per owner. Transfer the view and handle together
+   with synchronization. Finish all view access before Submit. Submit accepts
+   1–32 live handles belonging to that owner. On error the sender retains all
+   handles. On ErrReturnsFull arrange for the owner to Drain before retrying.
+   Eight batches can be outstanding. Only Submit is concurrent.
+4. Drain processes ready batches in unspecified order. It checks generations
+   and continues past errors. Never resubmit a successful batch. Stop producers,
+   drain and free all live slots before Close. Never reuse views after return
+   or handles across worker lifetimes. The 32-bit generation wraps and skips zero.
+   Handles are for trusted callers.
+
+Adaptive doubles per-slot storage from 8 to 16 bytes. Pass stable stream IDs
+to AllocFor and call AdvanceEpoch at meaningful application boundaries.
+Trim scans issued ranges and advises whole idle payload pages on owned Unix
+mappings. Its count measures advice, which may repeat across calls. Measure RSS
+separately. Schedule it outside latency-sensitive loops. Worker honors poison
+on free and provides no guard pages or redzones.

@@ -38,6 +38,7 @@ A pure-Go, zero-CGO off-heap memory management suite modeled on `jemalloc`, with
 | `Allocator` | Sharded `jemalloc`-style allocator (32 cache-line-padded shards, 15 segregated classes 64 B..1 MiB, direct-`mmap` for > 1 MiB) |
 | `Lease` | Value-type RAII handle returned by `Acquire` / `AcquireWithShard` (idempotent `Release()`, `0 B/op, 0 allocs/op`) |
 | `Handle` | 64-bit generation-tagged handle (`gen \| class \| shard \| extent \| slot`; `0` always invalid) |
+| [`Worker`](docs/api.md#worker) | One owner with bounded size classes, optional remote returns and lifetime-aware placement. |
 | [`LocalSlab`](docs/api.md#localslab) | One worker per slab. On Unix both payload and slot metadata live in the mapping. No locks in allocation or free. |
 | `Slab` | Fixed-slot off-heap slab (optional mutex for single-owner or concurrent use) |
 | `TieredSlab` | Sorted size-classed `Slab` tiers with anonymous `mmap` spill and Go-heap fallback |

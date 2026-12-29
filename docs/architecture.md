@@ -200,3 +200,23 @@ Package `github.com/thesyncim/vibemem/extsort` is a zero-`unsafe`, stdlib-only e
 - **Bounded run builder**: `RunBuilder` caps unsorted windows by both descriptor count and key-arena bytes, sorting and OR-coalescing duplicate keys into contiguous authenticated run pages.
 - **64-level binary ladder & k-way merge**: `RunSet` merges equal-level runs immediately (`O(log runs)` descriptors and rewrite work); `MergeRuns` performs multi-pass fixed-fan-in (`MaxFanIn = 64`) merges rediscovering run boundaries purely from page headers.
 - **`ForEachMerged`**: Streams merged records in ascending order while validating contiguity, page ordinals, termination flags, and strict inter-page ordering.
+
+## Worker ownership and placement
+
+Each size class has a fixed payload base and a metadata base. A handle selects
+a slot by index within the class. Resolving it checks owner, bounds, live size
+and generation before exposing a capacity-clipped view. Each lane keeps 16
+indices locally and chains surplus free indices through idle metadata words.
+The owner updates counters directly. No TLS lookup, thread pinning, background
+goroutine or queue polling is required to allocate or free locally.
+
+Adaptive placement learns from age at free, including time queued for return.
+Long-lived streams grow from the high end of each class and short-lived ones
+from the low end. Either can reuse the other's free slots at capacity. This
+can concentrate survivors without moving live views. Incorrect predictions
+can leave mixed pages and add bookkeeping cost.
+
+A producer reserves a free queue slot by atomic compare-and-swap, copies its
+handles and publishes the ready bit. The owner reads only published slots and
+clears both bits after processing. Shutdown requires an empty reservation
+mask, so it cannot race past a producer holding an unpublished slot.
