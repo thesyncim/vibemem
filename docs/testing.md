@@ -76,9 +76,29 @@ Under `go test -tags memguard -v -count=1 ./...`, each failure mode spawns an is
 - `TestByteVecOffHeapAndReset`
 - `ExampleAllocator_lease`, `ExampleAllocator_stats`, `ExampleSlab`, `ExampleTieredSlab`, `ExampleByteVec`
 
+### Lifecycle Tracking (`memlife/`)
+
+- `tracker_test.go` — atomic counter updates, zero-alloc fast path, debug stack capture, double-free detection, `AssertDeltaZero`, `HeapBackend`/`MmapBackend`/`Region`/`Arena` contract tests, pin/unpin races, and release-error accounting retention.
+- `vibemem_backend_test.go` — `VibeMemBackend` contract, `LiveBytes` exactness, `Purge()`, and `BenchmarkVibeMemAllocatorAcquireRelease`.
+- `pool_test.go` — `Pool[T]` and `BytePool` min/max/drop bounds, `ResetSlice`/`ReuseCap`/`ReuseBytes`, warm zero-alloc checks, and `BenchmarkPoolGetPut` / `BenchmarkBytePoolGetPut`.
+- `mmap_slab_test.go` — `OffHeapSlab` validation, single-owner lifecycle, concurrent `-race`, warm zero-allocs, and `BenchmarkOffHeapSlabAllocFree`.
+- `tiered_slab_test.go` — `TieredSlab` tier sorting, overflow, `mmap` spill, heap fallback, steady-state zero-allocs, concurrent `-race`, and leak checks.
+- `byte_vec_test.go` — `ByteVec` empty/growth, `MmapBackend` leak check, and reset zero-allocs.
+- `example_test.go` — `ExampleVibeMemBackend`, `ExampleHeapBackend_arena`, `ExampleBytePool`, `ExampleByteVec`, `ExampleTieredSlab`.
+
+### Disk-Backed Spilling (`spill/`)
+
+- `spill_test.go` — `Log` multi-region integrity, `Array` `Set`/`Truncate`, `Index` `Find`/`Delete`/`grow`, flat Go-heap growth check, write-failure poisoning, and embedded-NUL rejection.
+- `coalesce_test.go` — verifies coalesced write buffers reduce syscall counts and release cleanly with zero `memlife` leaks.
+- `reuse_test.go` — `File.Create` reuse after `Close` and `BenchmarkFileReuse`.
+- `trim_test.go` — verifies resident-set trimming keeps live mapped views valid and readable.
+- `scratch_darwin_test.go` — verifies Darwin scratch truncation happens only on final close.
+- `example_test.go` (`//go:build unix`) — `ExampleLog`, `ExampleArray`, `ExampleIndex`.
+
 ## Benchmark Reproduction
 
 ```bash
 go test -run=^$ -bench=BenchmarkAllocator -benchmem -count=3 .
 GOEXPERIMENT=simd go test -run=^$ -bench='Benchmark(PoisonFill|VerifyCanary)' -benchmem -count=3 .
+go test -run=^$ -bench=. -benchmem -count=1 ./memlife ./spill
 ```

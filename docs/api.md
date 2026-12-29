@@ -139,3 +139,85 @@ Pointer-free packed byte vector (`data []byte` + `offs []uint32`). Zero value is
 - `(*ByteVec).Reserve(count, bytes int)`
 - `(*ByteVec).Reset()` — retains backing capacity/lease for zero-allocation reuse.
 - `(*ByteVec).Release()` — idempotent; releases any backing `Allocator` lease.
+
+---
+
+# Package `memlife`
+
+Package import path: `github.com/thesyncim/vibemem/memlife`
+
+## Tags and Accounting
+
+- `type Tag uint8` — subsystem identifiers: `TagStoreMem`, `TagStoreIOArena`, `TagScratchLease`, `TagSpill`, `TagVGraph`, `TagExprJIT`, `TagByteMap`, `TagQueryScratch`, `TagStorageSlab`, `TagTinScratch`, `NumTags`.
+  - `(Tag).String() string`
+- `type TagStats struct` — `Tag`, `LiveBytes`, `LiveAllocs`, `PeakBytes`, `TotalAllocs`, `TotalFrees`, `DoubleFrees`, `UseAfterClose`.
+- `type Stats struct` — `Epoch`, `Tags [NumTags]TagStats`, and aggregate `Total*` fields.
+- `type LeakRecord struct` — `ID`, `Tag`, `Size`, `Stack`.
+- Atomic counters & snapshots:
+  - `func LiveBytes(tag Tag) uint64`
+  - `func LiveAllocs(tag Tag) uint64`
+  - `func AddLive(tag Tag, size uint64)` / `func SubLive(tag Tag, size uint64)`
+  - `func RecordAlloc(tag Tag, size uint64) uint64` / `func RecordFree(tag Tag, id, size uint64)`
+  - `func TrackDebugAlloc(tag Tag, size uint64) uint64` / `func TrackDebugFree(tag Tag, id uint64) bool`
+  - `func RecordDoubleFree(tag Tag)` / `func RecordUseAfterClose(tag Tag)`
+  - `func TagSnapshot(tag Tag) TagStats` / `func Snapshot() Stats` / `func Reset()`
+- Debug tracking & leak assertions:
+  - `func DebugTrackingEnabled() bool`
+  - `func EnableDebugTracking() func()` (refcounted)
+  - `func Leaks(minEpoch uint64, tags ...Tag) []LeakRecord`
+  - `func AssertNoLeaks(t testingTB, tags ...Tag)`
+  - `func AssertDeltaZero(t testingTB, before Stats, tags ...Tag)`
+
+## Sentinel Errors
+
+`ErrClosed`, `ErrDoubleFree`, `ErrUseAfterClose`, `ErrPinned`, `ErrInvalidSize`, `ErrBackendClosed`.
+
+## `Backend`, `Arena`, and `Region`
+
+- `type Backend interface`: `Name() string`, `Alloc(size int, tag Tag) (*Region, error)`, `NewArena(tag Tag, capBytes int) (Arena, error)`, `Close() error`.
+  - `type HeapBackend struct` — `NewHeapBackend() *HeapBackend`
+  - `type MmapBackend struct` — `NewMmapBackend() Backend` (anonymous `mmap` on Unix, heap fallback on `!unix`)
+  - `type VibeMemBackend struct` — `NewVibeMemBackend(opts ...vibemem.Option) Backend`, plus `Purge() int` and `Stats() vibemem.Stats`
+- `type Arena interface`: `Tag() Tag`, `Cap() int`, `Used() int`, `Alloc(size int) (*Region, error)`, `Reset() error`, `Close() error`.
+- `type Region struct` — `NewRegion(tag Tag, data []byte, release func([]byte) error) *Region`, `Tag()`, `Len()`, `Bytes() ([]byte, error)`, `Pin() error`, `Unpin() error`, `Close() error` (idempotent), `Release() error` (strict once-only).
+
+## Tagged Pools and Data Structures
+
+- `type Pool[T any] struct` — `NewPool[T any](init func() *T, reset func(*T) bool) Pool[T]`, `Get() *T`, `Put(v *T)`.
+- `type BytePool struct` — `NewBytePool(defaultCap, maxCap int) BytePool`, `Get(minCap int) *[]byte`, `Put(bp *[]byte)`.
+- Slice helpers: `ResetSlice[S ~[]E, E any](s S, maxCap int) S`, `ReuseCap[S ~[]E, E any](s S, maxCap int) S`, `ReuseBytes(b []byte, maxCap int) []byte`.
+- `type OffHeapSlab struct` / `type SlabHandle uint64` — `NewOffHeapSlab(tag Tag, slotSize, capacity int, threadSafe bool) (*OffHeapSlab, error)`, `Alloc()`, `Bytes(h)`, `Free(h)`, `LiveSlots()`, `CapBytes()`, `SlotSize()`, `Capacity()`, `Close()`.
+- `type TieredSlab struct` / `type SlabTier struct` / `type SlabLease struct` — `NewTieredSlab(tag Tag, tiers []SlabTier, threadSafe bool) (*TieredSlab, error)`, `Tag()`, `TierCount()`, `TierStats(i)`, `Acquire(size)`, `AcquireTier(tier, size)`, `Close()`.
+- `type ByteVec struct` — `NewByteVec(tag Tag, backend Backend) ByteVec`, `Len()`, `ByteLen()`, `At(i)`, `Append(b)`, `AppendString(s)`, `Reserve(count, bytes)`, `Reset()`, `Release()`.
+
+---
+
+# Package `spill`
+
+Package import path: `github.com/thesyncim/vibemem/spill`
+
+## Constants, Errors, and Probes
+
+- `const Supported` — `true` on `unix`, `false` otherwise.
+- `const MaxRecordBytes = math.MaxUint32`.
+- `var ErrUnsupported` — returned by `Create` when `Supported` is `false`.
+- `func RetainedAddressBytes() uint64` — total virtual bytes parked in the retired-mapping zero-page address pool (`0` on `!unix`).
+
+## `File`
+
+- `func Create(dir string) (*File, error)` — opens an anonymous (`O_TMPFILE`) or immediately-unlinked scratch file in `dir` (`os.TempDir` if empty).
+- `(*File).Create(dir string) error` — reopens a zero or closed `File`.
+- `(*File).Err() error` — returns the error that poisoned the file, if any.
+- `(*File).Size() uint64` — current file length in bytes.
+- `(*File).Close() error` — retires every mapping, records `memlife.RecordFree(memlife.TagSpill, ...)`, and closes the descriptor.
+
+## `Log`, `Array`, and `Index`
+
+- `type Ref struct { Region uint32; Len uint32; Off uint64 }`
+- `type Log struct` — `NewLog(f *File) *Log`, `Reset(f *File)`, `Flush() error`, `Bytes() uint64`, `Append(b []byte) (Ref, error)`, `Get(ref Ref) []byte`.
+- `type Array struct` — `NewArray(f *File, width int) *Array`, `Reset(f *File, width int)`, `Flush() error`, `Len() uint64`, `Append(rec []byte) (uint64, error)`, `Get(i uint64) []byte`, `Set(i uint64, rec []byte) error`, `Truncate(n uint64)`.
+- `type Index struct` — `NewIndex(f *File) *Index`, `Reset(f *File)`, `Len() uint64`, `Find(hash uint64, match func(ord uint64) bool) (uint64, bool)`, `Insert(hash, ord uint64) error`, `Delete(hash, ord uint64) error`.
+
+## `Scratch`
+
+- `type Scratch struct` — unmapped, unlinked scratch file (`OpenScratch(dir string) (Scratch, error)`, `Close() error`; on Unix also `Truncate(int64) error`, `ReadAt([]byte, int64) (int, error)`, `WriteAt([]byte, int64) (int, error)`).

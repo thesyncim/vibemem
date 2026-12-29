@@ -1,6 +1,6 @@
 # Architecture
 
-`vibemem` provides off-heap memory allocation in pure Go with zero `unsafe` imports, zero CGO, and a single external dependency (`golang.org/x/sys`). On Unix platforms, backing memory comes from anonymous `mmap` mappings outside the Go garbage-collected heap. On non-Unix platforms (`!unix`), allocation falls back to Go byte slices while preserving identical API semantics.
+`vibemem` provides off-heap memory allocation, lifecycle tracking (`memlife`), and `mmap`-backed scratch spilling (`spill`) in pure Go with zero CGO. The root package `vibemem` and `memlife` have zero `unsafe` imports; `spill` isolates `unsafe` to two Unix `mmap` files (`spill/mmap_unix.go` and `spill/trim_darwin.go`). Dependencies are `golang.org/x/sys`, `github.com/thesyncim/vibekit/bufpoison` (used by `memlife`), and `github.com/thesyncim/vibejson/x/byteview` (used by `spill` on Unix). On Unix platforms, backing memory comes from anonymous `mmap` mappings outside the Go garbage-collected heap. On non-Unix platforms (`!unix`), allocation falls back to Go byte slices while preserving identical API semantics.
 
 ## Sharded Magazines
 
@@ -111,8 +111,39 @@ On Unix builds with `-tags memguard` (`memguard_unix.go`), `Allocator` routes ev
   5. Evicted mappings are unmapped; stack tombstones remain in a bounded ring (`4,096` entries) so subsequent double-frees still panic with both allocation and first-free stack traces.
 - `Close()` checks all remaining live entries, formats each leaked handle, size, and full creation stack trace, unmaps all mappings, and panics if any leak was found.
 
-## Auxiliary Components
+## Auxiliary Components (root package `vibemem`)
 
 - `Slab`: fixed-slot allocator over a single anonymous `mmap` block with 8-byte aligned slots, 64-bit generation-tagged `SlabHandle`, optional mutex (`threadSafe`), and poison-on-free.
 - `TieredSlab`: sorted array of `Slab` tiers returning value-type `SlabLease`. Allocation falls through exact-fit tier -> larger tier -> anonymous `mmap` spill -> Go-heap fallback. `AcquireTier` strictly restricts allocation to a single tier.
 - `ByteVec`: pointer-free packed byte vector (`data []byte` + `offs []uint32`, `len(items)+1` boundaries). Backed by `*Allocator` via `Lease` when non-nil, or Go heap when nil.
+
+## Lifecycle Control Plane (`memlife`)
+
+Package `github.com/thesyncim/vibemem/memlife` provides a pluggable allocator interface and tag-based accounting layer designed so callers can swap heap, anonymous `mmap`, or `vibemem.Allocator` storage without losing ownership or leak diagnostics.
+
+- **Cache-line-padded tag counters**: `tagCounters` tracks `liveBytes`, `liveAllocs`, `peakBytes`, `totalAllocs`, `totalFrees`, `doubleFrees`, and `useAfterClose` per `Tag` (`TagStoreMem`..`TagTinScratch`), padded to 128 bytes to avoid false sharing across Apple Silicon and x86 prefetcher pairs.
+- **Zero-alloc production fast path**: `RecordAlloc` / `RecordFree` execute atomics only and return `0` when debug tracking is disabled. Enabling debug tracking (`EnableDebugTracking()`, refcounted) records up to 16 `runtime.Callers` PCs per live allocation so `Leaks`, `AssertNoLeaks`, and `AssertDeltaZero` print full creation stacks.
+- **Strict `Region` & `Arena` ownership**: `Region` enforces pin-counted borrowing (`Pin`/`Unpin`), idempotent `Close()`, strict once-only `Release()` (recording `ErrDoubleFree`), and `ErrUseAfterClose` checks. If a release callback fails, the region stays open and charged so `LiveBytes` matches still-mapped OS memory.
+- **Backends**:
+  - `HeapBackend` — Go byte slices; serves as fallback and executable contract reference.
+  - `MmapBackend` — anonymous page-rounded `syscall.Mmap` mappings on Unix (heap fallback on `!unix`).
+  - `VibeMemBackend` — delegates `Alloc` and `NewArena` to a sharded `*vibemem.Allocator`, exposing `Purge()` and `Stats()`.
+- **Tagged pools and structures**: `Pool[T]` (bounded generic `sync.Pool` wrapper with `reset` drop hook), `BytePool` (zero-boxing `*[]byte` pool using `vibekit/bufpoison` on return), `OffHeapSlab`, `TieredSlab`, and `ByteVec` (all charged to `memlife.Tag`).
+
+## Disk-Backed Scratch Spilling (`spill`)
+
+Package `github.com/thesyncim/vibemem/spill` keeps working sets in unlinked scratch files so size is bounded by disk rather than the Go heap.
+
+- **Anonymous/unlinked scratch files**: On Linux, `openAnonymous` tries `O_TMPFILE | O_RDWR | O_EXCL | O_CLOEXEC | O_LARGEFILE` first so no directory entry ever exists; other Unix platforms create and immediately unlink the file. Non-Unix platforms report `Supported == false` and return `ErrUnsupported` from `Create` (while `OpenScratch` falls back to `os.CreateTemp` + `os.Remove`).
+- **Write with `pwrite`, read via read-only `MAP_SHARED`**: Writes go through `unix.Pwrite` (never through the mapping) so a full disk surfaces as a clean write error instead of `SIGBUS`. Any I/O error poisons `File` via an atomic error pointer so that call and all subsequent calls return the same error.
+- **64 KiB aligned regions & coalesced writes**: Every region offset and length is aligned to `align = 64 KiB`. `Log` and `Array` coalesce small appends into a pooled `256 KiB` write buffer from `memlife.NewBytePool(256<<10, 1<<20)` and flush on full buffer, region rollover, explicit `Flush()`, or before reads (`Get`/`Set`).
+- **Retired-address zero-page pool (`spill/mmap_unix.go`)**: Retired mappings are replaced in place (`MAP_PRIVATE | MAP_ANON | MAP_FIXED | PROT_READ`) with anonymous zero pages and parked in a length-keyed pool (`RetainedAddressBytes()`). Stale slices read zeros rather than faulting, and future mappings of the same length reuse the virtual address range.
+- **Resident-set trimming**: After `trimBytes = 32 MiB` of accounted reads, `touch` trims live regions:
+  - Non-Darwin Unix (`spill/trim_unix.go`): `madvise(MADV_DONTNEED)` drops page-table entries while keeping bytes in the page cache.
+  - Darwin (`spill/trim_darwin.go`): remaps the same file range over itself (`MAP_SHARED | MAP_FIXED`), avoiding Darwin's `MADV_DONTNEED` no-op on shared mappings and avoiding `MS_INVALIDATE` eviction/writeback.
+- **Accounting**: Every live region is registered with `memlife.RecordAlloc(memlife.TagSpill, ...)` and released with `memlife.RecordFree` on `unmap` / `Close`.
+- **Structures**:
+  - `Log` — append-only variable-length bytes (`Ref`), regions double from `1 MiB` up to `1 GiB`.
+  - `Array` — fixed-width records (`1..64 KiB`) supporting `Append`, `Get`, `Set`, and `Truncate`; regions double from `4,096` records up to `1 GiB`.
+  - `Index` — open-addressing hash table (`hash uint64` -> `ord uint64`, 16 B slots) grown in-place across fresh zeroed regions without staging on the Go heap.
+  - `Scratch` — unmapped, unlinked file supporting `ReadAt`, `WriteAt`, `Truncate`, and `Close` (Darwin truncates to 0 on final close if written to discard dirty pages).

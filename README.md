@@ -1,10 +1,10 @@
 # vibemem
 
-A pure-Go, zero-`unsafe`, zero-CGO off-heap memory allocator suite modeled on `jemalloc`.
+A pure-Go, zero-CGO off-heap memory management suite modeled on `jemalloc`, with lifecycle tracking (`memlife`) and mmap-backed scratch spilling (`spill`).
 
-- **Zero `"unsafe"` imports**
-- **Zero CGO**
-- **Single external dependency**: `golang.org/x/sys` (`v0.47.0`)
+- **Zero CGO** across all packages
+- **Zero `"unsafe"` imports** in `vibemem` and `memlife`; `spill` isolates `"unsafe"` to 2 Unix `mmap` files (`spill/mmap_unix.go`, `spill/trim_darwin.go`)
+- **Minimal dependencies**: `golang.org/x/sys` (`v0.47.0`), `github.com/thesyncim/vibekit` (`v0.2.0`, `bufpoison`), `github.com/thesyncim/vibejson` (`v0.11.1`, `x/byteview`)
 - **GC-invisible storage**: anonymous `mmap` extents on Unix (Go-heap fallback on `!unix`)
 - **OS RSS reclamation**: `madvise(MADV_DONTNEED)` + `munmap` on idle extent decay, `Purge()`, and `Close()`
 - **SIMD acceleration** (`GOEXPERIMENT=simd`, Go 1.27 `simd/archsimd`): NEON 128-bit (`arm64`) and runtime-guarded AVX2 256-bit (`amd64`) kernels for buffer poisoning and keyed canary verification
@@ -17,7 +17,15 @@ A pure-Go, zero-`unsafe`, zero-CGO off-heap memory allocator suite modeled on `j
 - [docs/api.md](docs/api.md) — Exported API, options, `Stats` fields, errors, and ownership contracts
 - [docs/testing.md](docs/testing.md) — Verification matrix, `memguard` subprocess proofs, fuzzing, differential oracle, and benchmark reproduction
 
-## Components
+## Packages
+
+| Package | `unsafe` | Purpose |
+| --- | --- | --- |
+| `github.com/thesyncim/vibemem` | None | Sharded `jemalloc`-style off-heap allocator (`Allocator`, `Lease`, `Handle`, `Slab`, `TieredSlab`, `ByteVec`) |
+| `github.com/thesyncim/vibemem/memlife` | None | Tag-based lifecycle/leak tracking, `Backend`/`Arena`/`Region`, `VibeMemBackend`, `MmapBackend`, `HeapBackend`, `OffHeapSlab`, `TieredSlab`, `ByteVec`, `Pool`/`BytePool` |
+| `github.com/thesyncim/vibemem/spill` | 2 Unix files | Unlinked scratch `File` with `mmap`-backed `Log`, `Array`, `Index`, and unmapped `Scratch` (zero-page retired address pool) |
+
+## Components (root package `vibemem`)
 
 | Type | Purpose |
 | --- | --- |
@@ -73,7 +81,7 @@ func main() {
 }
 ```
 
-See [example_test.go](example_test.go) for runnable `Example*` doc tests covering `Allocator`/`Lease`, `Stats()`, `Slab`, `TieredSlab`, and `ByteVec`.
+See [example_test.go](example_test.go), [memlife/example_test.go](memlife/example_test.go), and [spill/example_test.go](spill/example_test.go) for runnable `Example*` doc tests covering all three packages.
 
 ## Build Tags
 
