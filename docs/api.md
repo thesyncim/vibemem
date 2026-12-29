@@ -383,21 +383,32 @@ buffers by size class. For one fixed size and local frees, LocalSlab has less
 work per operation. For concurrent allocation from the same pool use Allocator.
 See [ExampleWorker](../worker_example_test.go) for a complete lifecycle.
 
-1. Set Slots at each SizeClassIndex you need (up to 1,048,576 per class).
-   Init maps payload and slot metadata separately on Unix. Other targets use
-   heap slices. To reuse budgeted storage, pass InitRegion an exclusive region
-   of at least the sum returned by Layout. Keep its lease through Close.
-   InitRegion clears the metadata. Buffer contents can include previous data.
-2. Keep the Worker on one goroutine. Never copy an initialized Worker or queue.
+Set `WorkerConfig.Slots` at each `SizeClassIndex` you need, up to 1,048,576
+per class. The hard limits are the same in all three modes.
+
+| Method | When to use it | Mapping behavior |
+| --- | --- | --- |
+| `Init` | High limits across several sizes with variable demand | On 64-bit Unix with multiple classes and more than 1 MiB of configured payload, maps metadata up front and payload blocks on first use. Otherwise behaves like `InitFixed`. |
+| `InitFixed` | Requests cannot tolerate new mappings | Reserves the full payload and metadata at startup, as in the original Worker. Each Unix mapping is page-rounded. Other targets use heap slices. |
+| `InitRegion` | Existing memory budget or lease | Borrows exclusive storage of at least the sum returned by `Layout`. Only metadata is cleared. Keep the lease through `Close`. |
+
+On-demand mapping can fail on first use or after trimming. The slot stays
+available for retry. This path can enter the OS and incur Go runtime bookkeeping.
+If every slot is used, cache spacing and page rounding can cost more address
+space than the fixed layout. Use `Stats` for current mapped bytes. These exclude
+the Worker and queue objects. Buffer contents can include previous data.
+
+1. Keep the Worker on one goroutine. Never copy an initialized Worker or queue.
    Alloc returns ErrWorkerFull when its class is full. Drain, apply backpressure
    or free local buffers before retrying. Stats counts pending returns as live.
-3. For remote consumers, assign unique IDs across communicating workers and
+2. For remote consumers, assign unique IDs across communicating workers and
    supply a fresh ReturnQueue per owner. Transfer the view and handle together
-   with synchronization. Finish all view access before Submit. Submit accepts
-   1–32 live handles belonging to that owner. On error the sender retains all
-   handles. On ErrReturnsFull arrange for the owner to Drain before retrying.
-   Eight batches can be outstanding. Only Submit is concurrent.
-4. Drain processes ready batches in unspecified order. It checks generations
+   with synchronization. Finish all view access before calling `SubmitOne(h)`
+   or `Submit(handles)`. Each submission transfers 1–32 live handles belonging
+   to that owner. On error the sender retains all handles. On ErrReturnsFull
+   arrange for the owner to Drain before retrying. Up to eight submissions
+   can be outstanding. Only these two queue methods are concurrent.
+3. Drain processes ready batches in unspecified order. It checks generations
    and continues past errors. Never resubmit a successful batch. Stop producers,
    drain and free all live slots before Close. Never reuse views after return
    or handles across worker lifetimes. The 32-bit generation wraps and skips zero.
@@ -405,7 +416,9 @@ See [ExampleWorker](../worker_example_test.go) for a complete lifecycle.
 
 Adaptive doubles per-slot storage from 8 to 16 bytes. Pass stable stream IDs
 to AllocFor and call AdvanceEpoch at meaningful application boundaries.
-Trim scans issued ranges and advises whole idle payload pages on owned Unix
-mappings. Its count measures advice, which may repeat across calls. Measure RSS
-separately. Schedule it outside latency-sensitive loops. Worker honors poison
-on free and provides no guard pages or redzones.
+Trim unmaps empty on-demand blocks and advises whole idle pages in retained
+Unix mappings. It returns the sum of unmapped and advised bytes. Advice may
+repeat. Compare Stats before and after Trim to measure address space returned.
+Measure RSS separately. Trim leaves borrowed and heap storage alone. Schedule
+it outside latency-sensitive loops. Worker honors poison on free and provides
+no guard pages or redzones.

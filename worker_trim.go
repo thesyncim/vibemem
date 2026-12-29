@@ -2,40 +2,66 @@ package vibemem
 
 import "encoding/binary"
 
-// Trim advises the OS that whole idle payload pages can be reclaimed.
-// It inspects only previously issued magazine ranges. It never relocates
-// buffers or touches their contents. The return value counts advised bytes,
-// which can include pages advised previously. No-op on caller-owned regions
-// and heap-backed targets. Call only from the owner.
+// Trim unmaps empty growth blocks and advises whole idle pages in retained
+// mappings. The return value counts unmapped and advised bytes. Advice may
+// repeat across calls. No-op on caller-owned regions and heap-backed targets.
+// Call only from the owner.
 func (w *Worker) Trim() (int, error) {
-	if w == nil || w.closed || w.payload == nil {
+	if w == nil || w.closed || w.meta == nil {
 		return 0, ErrClosed
 	}
 	if !outsideHeap || !w.owned {
 		return 0, nil
 	}
-	page := osPageSize()
 	total := 0
 	for class := range w.classes {
 		b := &w.classes[class]
-		width := sizeClassTable[class]
-		for _, span := range [2][2]uint32{{0, b.low}, {b.high, b.limit}} {
-			start := b.base + int(span[0])*width
-			for i := span[0]; i < span[1]; i++ {
+		if b.limit == 0 {
+			continue
+		}
+		for block := uint32(0); block*b.blockSlots < b.limit; block++ {
+			data := w.blocks[b.blockBase+block]
+			if data == nil {
+				continue
+			}
+			first := block * b.blockSlots
+			last := min(first+b.blockSlots, b.limit)
+			start := b.skew(block)
+			if w.payload != nil {
+				// Fixed classes share the initial mapping. Align advice relative to
+				// that mapping even when the class begins in the middle of a page.
+				data = w.payload
+				start = b.base
+			}
+			end := start + int(last-first)*b.stride
+			idle := start
+			for i := first; i < last; i++ {
+				if i >= b.low && i < b.high {
+					i = b.high - 1
+					continue
+				}
 				off := b.meta + (int(i) << w.shift)
-				n := binary.LittleEndian.Uint32(w.meta[off+4:])
+				n := binary.LittleEndian.Uint32(w.meta[off:])
 				if n == 0 || n&freeLink != 0 {
 					continue
 				}
-				end := b.base + int(i)*width
-				count, err := w.trimRange(start, end, page)
+				pos := start + int(i-first)*b.stride
+				count, err := trimWorkerRange(data, idle, pos)
 				total += count
 				if err != nil {
 					return total, err
 				}
-				start = end + width
+				idle = pos + b.stride
 			}
-			count, err := w.trimRange(start, b.base+int(span[1])*width, page)
+			if w.payload == nil && idle == start {
+				if err := mmapRelease(data); err != nil {
+					return total, err
+				}
+				w.blocks[b.blockBase+block] = nil
+				total += cap(data)
+				continue
+			}
+			count, err := trimWorkerRange(data, idle, end)
 			total += count
 			if err != nil {
 				return total, err
@@ -45,13 +71,14 @@ func (w *Worker) Trim() (int, error) {
 	return total, nil
 }
 
-func (w *Worker) trimRange(start, end, page int) (int, error) {
+func trimWorkerRange(data []byte, start, end int) (int, error) {
+	page := osPageSize()
 	lo := (start + page - 1) &^ (page - 1)
 	hi := end &^ (page - 1)
 	if lo >= hi {
 		return 0, nil
 	}
-	if err := madviseDontNeed(w.payload[lo:hi]); err != nil {
+	if err := madviseDontNeed(data[lo:hi]); err != nil {
 		return 0, err
 	}
 	return hi - lo, nil

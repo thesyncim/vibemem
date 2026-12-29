@@ -141,3 +141,18 @@ go test -run=^$ -bench=BenchmarkAllocator -benchmem -count=3 .
 GOEXPERIMENT=simd go test -run=^$ -bench='Benchmark(PoisonFill|VerifyCanary)' -benchmem -count=3 .
 go test -run=^$ -bench=. -benchmem -count=1 ./memlife ./spill ./scratchlease ./arenapool ./pagecache ./extsort
 ```
+
+### Worker scaling and memory
+
+```bash
+go test . -race -run 'Worker|ReturnQueue' -count 5
+go test . -run '^$' -bench '^Benchmark(WorkerSessionChurn|SessionChurn|WorkerHandoff|WorkerLocal|WorkerReturn)$' -benchmem -cpu 1,4,8,16 -count 5
+go test . -run '^$' -bench '^BenchmarkWorkerFootprint$' -benchtime 1x
+```
+
+WorkerSessionChurn samples mappings before close, after all growth. Its
+reserved-B metric sums worker high-water marks. SessionChurn reports warm
+mappings after releasing the live set. Use WorkerFootprint for a matched
+comparison of peak virtual memory during synchronized bursts. WorkerReturn
+measures the queue cycle on one goroutine. WorkerHandoff includes channels
+and consumer scheduling. Run timing benchmarks without debug build tags.

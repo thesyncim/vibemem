@@ -277,10 +277,16 @@ func TestConcurrentWorkerReturns(t *testing.T) {
 		wg.Go(func() {
 			for j := range batches {
 				start := (i*batches + j) * ReturnBatchSize
-				for {
-					err := q.Submit(hs[start : start+ReturnBatchSize])
+				// Mix inline singletons with regular batches while Drain is running.
+				width := ReturnBatchSize
+				if j%4 == 0 {
+					width = 1
+				}
+				for pos := start; pos < start+ReturnBatchSize; {
+					err := q.Submit(hs[pos : pos+width])
 					if err == nil {
-						break
+						pos += width
+						continue
 					}
 					if err != ErrReturnsFull {
 						t.Error(err)
