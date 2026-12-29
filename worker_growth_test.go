@@ -552,3 +552,47 @@ func TestReturnQueueCloseWithOverflow(t *testing.T) {
 		}
 	}
 }
+
+// A reservation can be visible while the previous publisher's word is
+// still in the lane. Exercise both phase values, both high owner bits
+// and changes between singletons and batches.
+func TestReturnQueuePausedLaneReuse(t *testing.T) {
+	for _, id := range []uint8{0, 127, 128, 255} {
+		var w Worker
+		var q ReturnQueue
+		c := workerConfig(64, 2)
+		c.ID = id
+		c.Returns = &q
+		if err := w.Init(c); err != nil {
+			t.Fatal(err)
+		}
+		for round := range 8 {
+			count := 1 + round%2
+			q.state.Or(1)
+			if n, err := w.Drain(); err != nil || n != 0 {
+				t.Fatal(id, round, n, err)
+			}
+			if err := w.Close(); err != ErrReturnsPending {
+				t.Fatal(err)
+			}
+			for i := range count {
+				h, _, err := w.Alloc(64)
+				if err != nil {
+					t.Fatal(err)
+				}
+				q.slots[0][i] = h
+			}
+			msg := uint64(count)
+			if count == 1 {
+				msg = uint64(q.slots[0][0])
+			}
+			q.publishLane(0, msg)
+			if n, err := w.Drain(); err != nil || n != count {
+				t.Fatal(id, round, n, err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

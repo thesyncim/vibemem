@@ -93,6 +93,7 @@ type workerClass struct {
 type Worker struct {
 	payload, meta []byte
 	queue         *ReturnQueue
+	id            uint8
 	owned, closed bool
 	shift         uint8 // log2 metadata stride, zero until bound or once closed
 	epoch         uint32
@@ -247,7 +248,7 @@ func (w *Worker) bind(c WorkerConfig, buf, meta []byte, owned bool) error {
 	if !owned {
 		clear(meta)
 	}
-	w.payload, w.meta, w.queue = buf, meta, c.Returns
+	w.payload, w.meta, w.queue, w.id = buf, meta, c.Returns, c.ID
 	w.owned = owned
 	w.singlePrefix = workerMixedPrefix
 	w.shift = 3
@@ -537,8 +538,8 @@ func (w *Worker) Reissue(h WorkerHandle) (WorkerHandle, []byte, error) {
 	// Dedicated workers have no block bias or metadata displacement.
 	// Validate the prefix first so the class bits give the exact stride.
 	if w.singlePrefix != workerMixedPrefix {
-		i := uint32(h) - w.singlePrefix
-		if i >= uint32(len(w.meta)/8) {
+		i := uint32(h) & (workerSlots - 1)
+		if uint32(h)-w.singlePrefix >= uint32(len(w.meta)/8) {
 			return 0, nil, ErrStaleHandle
 		}
 		off := int(i) * 8
@@ -550,13 +551,18 @@ func (w *Worker) Reissue(h WorkerHandle) (WorkerHandle, []byte, error) {
 		if PoisonEnabled {
 			w.poison(h, &w.classes[uint64(h)>>20&15], uint32(word)&^workerLive)
 		}
-		gen := nextWorkerGeneration(h)
-		binary.LittleEndian.PutUint64(slot, gen|uint64(uint32(word)))
+		// Both words carry the same validated generation. Advancing
+		// them in parallel preserves the route and skips zero on wrap.
+		step := uint64(1) << 32
+		if h>>32 == 0xffffffff {
+			step += 1 << 32
+		}
+		binary.LittleEndian.PutUint64(slot, word+step)
 		w.allocs++
 		w.frees++
 		start := int(i) << (6 + (uint32(h) >> 20 & 15))
 		end := start + int(word&workerSizeMask)
-		return WorkerHandle(gen | uint64(uint32(h))), w.payload[start:end:end], nil
+		return h + WorkerHandle(step), w.payload[start:end:end], nil
 	}
 	return w.reissueGeneral(h)
 }

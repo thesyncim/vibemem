@@ -25,7 +25,7 @@ type ReturnQueue struct {
 	front atomic.Uint64
 	state atomic.Uint64
 	upper atomic.Uint32 // largest valid low word for this owner, zero until bound
-	_     uint32
+	seen  uint32        // owner-only, one bit per overflow lane
 	ready [frontLane]atomic.Uint64
 	_     [48]byte
 	slots [returnLanes][ReturnBatchSize]WorkerHandle
@@ -55,6 +55,19 @@ func validReturn(h WorkerHandle, upper uint32) bool {
 	return upper-uint32(h) < NumSizeClasses<<20 && h>>32 != 0
 }
 
+// Borrow the high bit of the redundant owner byte for a publication
+// phase. Batch lengths also leave this bit unused. The owner restores it
+// from its own ID for singletons and masks it out of batch lengths.
+const phaseBit = uint64(1) << 31
+
+// Only the producer holding the reservation writes this lane. It cannot
+// toggle the phase twice without an intervening drain, since only the
+// owner can release its reservation. An old word can safely stay in place.
+func (q *ReturnQueue) publishLane(i int, msg uint64) {
+	prev := q.ready[i].Load()
+	q.ready[i].Store(msg&^phaseBit | ^prev&phaseBit)
+}
+
 // SubmitOne transfers one handle using the same ownership rules as Submit.
 func (q *ReturnQueue) SubmitOne(h WorkerHandle) error {
 	if q == nil {
@@ -73,7 +86,23 @@ func (q *ReturnQueue) SubmitOne(h WorkerHandle) error {
 	if q.front.Load() == 0 && q.front.CompareAndSwap(0, uint64(h)) {
 		return nil
 	}
-	return q.publish(nil, uint64(h))
+	for {
+		state := q.state.Load()
+		if state == queueClosed {
+			return ErrClosed
+		}
+		free := ^state & reservedMask
+		// With all seven lanes occupied the mailbox may have opened
+		// again. Share the full-queue retry with batch senders.
+		if free == 0 {
+			return q.publish(nil, uint64(h))
+		}
+		claim := free & -free
+		if q.state.CompareAndSwap(state, state|claim) {
+			q.publishLane(bits.TrailingZeros64(claim), uint64(h))
+			return nil
+		}
+	}
 }
 
 // Submit transfers an entire batch or none. On success callers must stop
@@ -132,7 +161,7 @@ func (q *ReturnQueue) publish(batch []WorkerHandle, msg uint64) error {
 			if msg == frontCopying {
 				msg = uint64(copy(q.slots[i][:], batch))
 			}
-			q.ready[i].Store(msg)
+			q.publishLane(i, msg)
 			return nil
 		}
 	}
@@ -192,20 +221,20 @@ func (w *Worker) drainMany(q *ReturnQueue, msg, pending uint64) (int, error) {
 		i := bits.TrailingZeros64(pending)
 		pending &= pending - 1
 		word := q.ready[i].Load()
-		if word == 0 {
+		if (uint32(word) >> 31) == q.seen>>i&1 {
 			continue // reserved, not yet published
 		}
 		if word>>32 != 0 {
-			consume(WorkerHandle(word))
+			consume(WorkerHandle(word&^phaseBit | uint64(w.id&128)<<24))
 		} else {
-			for _, h := range q.slots[i][:word] {
+			for _, h := range q.slots[i][:word&^phaseBit] {
 				consume(h)
 			}
 		}
-		q.ready[i].Store(0)
 		released |= 1 << i
 	}
 	if released != 0 {
+		q.seen ^= uint32(released)
 		// Only the owner clears reservations. Subtracting a subset of
 		// the set bits cannot borrow from a concurrent producer's bit.
 		// Advance the sequence in the same atomic operation.
