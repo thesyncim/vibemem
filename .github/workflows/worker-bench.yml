@@ -42,8 +42,8 @@ jobs:
           go version
           git log -1 --oneline
           go test -c -o "$RUNNER_TEMP/head.test" .
-          # Use the same public-API microbenchmark on both revisions.
-          cp worker_size_test.go "$RUNNER_TEMP/base/"
+          # Install identical footprint instrumentation. Timing cases stay untouched.
+          cp worker_size_test.go worker_footprint_test.go "$RUNNER_TEMP/base/"
           cd "$RUNNER_TEMP/base"
           go test -c -o "$RUNNER_TEMP/base.test" .
       - name: Compare on the same VM
@@ -71,7 +71,7 @@ jobs:
           print('CPUs in affinity mask:', len(os.sched_getaffinity(0)))
           if len(os.sched_getaffinity(0)) < 4:
               raise SystemExit('Need at least four vCPUs')
-          cases = '^Benchmark(SessionChurn|WorkerSessionChurn|WorkerReturn|WorkerReturnBurst|WorkerLocal|WorkerHandoff)$'
+          cases = '^Benchmark(SessionChurn|WorkerSessionChurn|BatchSessionChurn|FixedSessionChurn|SplitSessionChurn|WorkerReturn|WorkerReturnBurst|WorkerLocal|LocalWorker|WorkerHandoff|WorkerCompletion)$'
           results = collections.defaultdict(list)
           for pair in range(8):
               for rev in (('base','head') if pair%2 == 0 else ('head','base')):

@@ -5,7 +5,8 @@ import "testing"
 // BenchmarkWorkerFootprint replays 16 sessions in lockstep. Each sample
 // sees the same live set for both allocators. Sample after each replacement
 // and at the top of each burst, before releasing temporary buffers.
-// This measures address space, not throughput, page faults or physical RAM.
+// Also sample resident Worker pages on Linux before and after the final
+// trim. Only the reservation is a high-water mark.
 func BenchmarkWorkerFootprint(b *testing.B) {
 	if !OutsideHeap() || MemguardEnabled() || PoisonEnabled {
 		b.Skip("normal mmap build only")
@@ -29,6 +30,8 @@ func BenchmarkWorkerFootprint(b *testing.B) {
 	}
 	large, _ := SizeClassIndex(65536)
 	cfg.Slots[large] += 24
+	pages := workerPageMap(b)
+	var resident, residentAfter int
 	var peak, sharedPeak, retained, afterTrim int
 	for b.Loop() {
 		var sessions [owners]session
@@ -87,6 +90,7 @@ func BenchmarkWorkerFootprint(b *testing.B) {
 			}
 		}
 		peak, afterTrim = 0, 0
+		resident, residentAfter = 0, 0
 		for id := range sessions {
 			s := &sessions[id]
 			for _, p := range s.live {
@@ -95,11 +99,13 @@ func BenchmarkWorkerFootprint(b *testing.B) {
 			// Worker never shrinks implicitly, so this is its high-water mark.
 			st := s.w.Stats()
 			peak += st.PayloadBytes + st.MetadataBytes
+			resident += workerResidentBytes(b, pages, &s.w)
 			if _, err := s.w.Trim(); err != nil {
 				b.Fatal(err)
 			}
 			st = s.w.Stats()
 			afterTrim += st.PayloadBytes + st.MetadataBytes
+			residentAfter += workerResidentBytes(b, pages, &s.w)
 			if err := s.w.Close(); err != nil {
 				b.Fatal(err)
 			}
@@ -108,6 +114,10 @@ func BenchmarkWorkerFootprint(b *testing.B) {
 		if err := a.Close(); err != nil {
 			b.Fatal(err)
 		}
+	}
+	if pages != nil {
+		b.ReportMetric(float64(resident), "resident-B")
+		b.ReportMetric(float64(residentAfter), "resident-trim-B")
 	}
 	b.ReportMetric(float64(peak), "worker-peak-B")
 	b.ReportMetric(float64(sharedPeak), "shared-peak-B")

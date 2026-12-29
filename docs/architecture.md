@@ -203,32 +203,43 @@ Package `github.com/thesyncim/vibemem/extsort` is a zero-`unsafe`, stdlib-only e
 
 ## Worker ownership and placement
 
-A Worker maps a contiguous metadata range per class. Each live word holds a
-generation and requested size. A free word holds the next slot and its next
-generation with a marker bit. Each lane needs only one head. These links
-survive releasing an entire payload block. Resolving a handle checks owner,
-bounds, live size and generation before exposing a capacity-clipped view.
+A Worker maps a contiguous metadata range per class. A live word stores
+the requested size in bits 0–20, the block index in bits 21–26, a live
+bit at 31 and the full generation in bits 32–63. A free word contains
+the next slot, route and next generation, ready to install as the lane
+head. Zero terminates the chain. Releasing a payload block preserves the
+links. Ordinary workers use eight bytes per slot. Adaptive workers use
+another eight for the allocation epoch, stream and lane.
+
+Each class stores the owner and class bits of its handles. Subtracting
+that prefix from the low 32 bits leaves a valid index only if the result
+is below the class limit. A different prefix is at least 2²⁰ away even
+across unsigned wraparound. That equals the maximum slot count. The unused
+class code 15 selects a zero-capacity entry. A second comparison checks
+the generation and live bit together before accessing a buffer. A free
+link can contain a matching generation but always has its live bit clear.
+
 The owner updates counters directly. No TLS lookup, thread pinning, background
 goroutine or queue polling is required to allocate or free locally.
 
 The Worker holds a fixed directory of 64 slices with signed displacements. Fixed storage uses
 one slice per class. In on-demand mode the layout allows one partial block
 per class and divides the remaining directory entries in proportion to
-configured bytes. The target block size has a 64 KiB floor. A precomputed
-reciprocal maps a 20-bit slot index to a block on first issue. The directory
-index then travels in bits 21–26 of the live metadata and free-list head.
-Fixed workers without adaptive placement can derive the route from the
-class and use just the slot index and generation in the free-list head.
+configured bytes. The target block size has a 64 KiB floor. A division on
+first issue determines the block for a slot. The directory index travels
+with the slot in both the live word and the free-list head.
 The public handle keeps all 32 generation bits. Reuse computes the payload
 offset from the slot index, stride and a displacement in the directory.
 The index stays valid across unmapping and regrowth because block boundaries
 are fixed for the worker lifetime. This adds one integer per directory entry
 and keeps the normal per-slot metadata at eight bytes.
 
-In growing workers, classes of 4 KiB and above stagger slot starts by
-128 bytes across consecutive
-slots, including across block boundaries, to spread header and tail accesses
-across cache sets. These gaps are outside the slices returned to callers.
+In growing workers, slots at least 4 KiB wide start at staggered offsets
+across consecutive blocks. On 4 KiB pages the gap is 64 bytes. This makes
+the stride an odd number of 64-byte cache lines, visiting all 64 offsets
+in a page before repeating. Other page sizes retain the 128-byte step
+and 128-position cycle. Padding stays outside the capacity-clipped views.
+Fixed and caller-owned mappings retain the exact configured layout.
 
 Adaptive placement learns from age at free, including time queued for return.
 Long-lived streams grow from the high end of each class and short-lived ones
@@ -242,6 +253,8 @@ the owner ID is fixed. A single compare-and-swap transfers ownership there.
 Other producers reserve a lane and publish an atomic word beside the mask.
 A nonzero generation identifies a single handle. A small positive value
 identifies the length of a copied batch. Single returns leave the batch
-arrays untouched. The owner skips unpublished lanes, resets published
-words after consumption and clears only the consumed reservations. Shutdown
+arrays untouched. If just the inline slot is present, the owner can release
+that reservation immediately after copying the handle. For other lanes an
+atomic exchange takes the published word and skips unpublished lanes. Batch
+reservations remain held until all reads of the batch complete. Shutdown
 can change the state to closed only while the whole word is empty.
