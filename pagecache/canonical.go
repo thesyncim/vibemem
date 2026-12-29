@@ -86,6 +86,8 @@ func (c *Cache) swapCanonicalDirty(
 		return ErrCanonicalChanged
 	}
 	copy(page, targetImg)
+	frame.flags.And(^uint32(frameFlagChecked))
+	c.dropSidecar(index)
 	frame.payloadLength = uint32(payloadLen)
 	frame.referenced.Store(true)
 	if restore {
