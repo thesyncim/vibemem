@@ -187,3 +187,32 @@ func TestByteVecOffHeapAndReset(t *testing.T) {
 	v.Release()
 	a.AssertNoLeaks(t)
 }
+
+func TestSlabRejectsUnoccupiedGeneration(t *testing.T) {
+	s, err := NewSlab(16, 65, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	check := func(h SlabHandle) {
+		if _, ok := s.Bytes(h); ok {
+			t.Fatal("unoccupied slot visible")
+		}
+		if err := s.Free(h); !errors.Is(err, ErrDoubleFree) {
+			t.Fatalf("free=%v", err)
+		}
+	}
+	check(makeSlabHandle(64, 1))
+	h, _, ok := s.Alloc()
+	if !ok {
+		t.Fatal("allocation failed")
+	}
+	if err := s.Free(h); err != nil {
+		t.Fatal(err)
+	}
+	i, g := splitSlabHandle(h)
+	check(makeSlabHandle(i, g+1))
+	if s.LiveSlots() != 0 || s.DoubleFrees() != 2 {
+		t.Fatal("invalid counters")
+	}
+}
