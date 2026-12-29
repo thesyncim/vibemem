@@ -292,26 +292,13 @@ type shardToken struct {
 type extent struct {
 	data     []byte
 	free     []uint16
-	freeBits []uint64
 	gens     []uint32
-	reqSizes []uint32 // exact requested byte size per slot
+	reqSizes []uint32 // zero for free slots, exact positive request for live slots
 	live     int
 	slotSize int
 	capacity int
 	prevGen  uint32
 	partPos  uint16 // valid only while listed in classBin.partialExtID
-}
-
-func (e *extent) isFree(slot uint32) bool {
-	return (e.freeBits[slot>>6] & (uint64(1) << (slot & 63))) != 0
-}
-
-func (e *extent) setFree(slot uint32) {
-	e.freeBits[slot>>6] |= uint64(1) << (slot & 63)
-}
-
-func (e *extent) clearFree(slot uint32) {
-	e.freeBits[slot>>6] &^= uint64(1) << (slot & 63)
 }
 
 // classBin holds dynamic mmap extents for one (shard, size class) pair.
@@ -346,7 +333,7 @@ type largeTable struct {
 	mu      sync.Mutex
 	nextID  uint64
 	nextGen uint32
-	live    map[Handle]*largeAllocEntry
+	live    map[Handle]largeAllocEntry
 	closed  bool
 }
 
@@ -409,7 +396,7 @@ func New(opts ...Option) *Allocator {
 		a.tokens[i] = shardToken{idx: uint32(i)}
 	}
 	a.large.nextGen = 1
-	a.large.live = make(map[Handle]*largeAllocEntry)
+	a.large.live = make(map[Handle]largeAllocEntry)
 	if memguardEnabled {
 		a.guard = newMemguardState(cfg)
 	}
@@ -514,6 +501,14 @@ func (a *Allocator) allocOnShard(shard uint32, size int) (Handle, []byte, error)
 	var extIdx uint16
 	if n := len(bin.partialExtID); n > 0 {
 		extIdx = bin.partialExtID[n-1]
+		// Fill a denser extent first so a sparse, short-lived batch can
+		// drain. Sampling the two ends keeps selection constant-time.
+		if n > 1 {
+			first := bin.partialExtID[0]
+			if bin.extents[first].live > bin.extents[extIdx].live {
+				extIdx = first
+			}
+		}
 	} else if n := len(bin.emptyExtIDs); n > 0 {
 		extIdx = bin.emptyExtIDs[n-1]
 		bin.emptyExtIDs = bin.emptyExtIDs[:n-1]
@@ -533,9 +528,8 @@ func (a *Allocator) allocOnShard(shard uint32, size int) (Handle, []byte, error)
 	slot := ext.free[nFree-1]
 	ext.free = ext.free[:nFree-1]
 	if nFree == 1 {
-		bin.partialExtID = bin.partialExtID[:len(bin.partialExtID)-1]
+		bin.removePartial(extIdx)
 	}
-	ext.clearFree(uint32(slot))
 	gen := ext.gens[slot]
 	ext.live++
 
@@ -585,35 +579,25 @@ func (a *Allocator) growBinLocked(bin *classBin, class int) (uint16, error) {
 		return 0, err
 	}
 
-	startGen := uint32(1)
-	if reused {
-		startGen = nextGen(bin.extents[extIdx].prevGen)
+	if !reused {
+		bin.extents = append(bin.extents, extent{})
 	}
-	free := make([]uint16, capacity)
-	gens := make([]uint32, capacity)
-	freeBits := make([]uint64, (capacity+63)/64)
-	for i := range capacity {
-		free[i] = uint16(capacity - 1 - i)
-		gens[i] = startGen
-		freeBits[i>>6] |= uint64(1) << (uint(i) & 63)
+	ext := &bin.extents[extIdx]
+	// A cached free stack is complete. Free already advanced each used
+	// slot's generation and allocation overwrites reqSizes before publication.
+	if ext.free == nil {
+		ext.free = make([]uint16, capacity)
+		// Share one pointer-free allocation without rounding tiny tables up.
+		words := make([]uint32, 2*capacity)
+		ext.gens = words[:capacity:capacity]
+		ext.reqSizes = words[capacity : 2*capacity : 2*capacity]
+		ext.prevGen = nextGen(ext.prevGen)
+		for i := range capacity {
+			ext.free[i] = uint16(capacity - 1 - i)
+			ext.gens[i] = ext.prevGen
+		}
 	}
-	reqSizes := make([]uint32, capacity)
-
-	ext := extent{
-		data:     data,
-		free:     free,
-		freeBits: freeBits,
-		gens:     gens,
-		reqSizes: reqSizes,
-		slotSize: slotSize,
-		capacity: capacity,
-		prevGen:  startGen,
-	}
-	if reused {
-		bin.extents[extIdx] = ext
-	} else {
-		bin.extents = append(bin.extents, ext)
-	}
+	ext.data, ext.slotSize, ext.capacity = data, slotSize, capacity
 
 	a.mappedBytes.Add(int64(cap(data)))
 	a.extents.Add(1)
@@ -630,8 +614,20 @@ func (a *Allocator) releaseExtentLocked(bin *classBin, extIdx uint16) error {
 	if err := mmapRelease(ext.data); err != nil {
 		return err
 	}
-	prevGen := ext.prevGen
-	*ext = extent{prevGen: prevGen}
+	// Retain metadata only for the next few remaps. Large slot arrays
+	// get one spare, small arrays get up to eight (about 10 KiB at 128 slots).
+	limit := 1
+	if ext.capacity <= 128 {
+		limit = 8
+	}
+	if n := len(bin.freeExtIDs); n >= limit {
+		old := &bin.extents[bin.freeExtIDs[n-limit]]
+		*old = extent{prevGen: old.prevGen}
+	}
+	ext.data = nil
+	if bin.closed {
+		*ext = extent{prevGen: ext.prevGen}
+	}
 	bin.freeExtIDs = append(bin.freeExtIDs, extIdx)
 
 	a.mappedBytes.Add(-int64(mapped))
@@ -665,7 +661,7 @@ func (a *Allocator) allocLarge(reqSize, needSize int) (Handle, []byte, error) {
 	if a.canaryEnabled {
 		writeRedzoneCanary(data, h, reqSize, reqSize+redzoneBytes)
 	}
-	a.large.live[h] = &largeAllocEntry{
+	a.large.live[h] = largeAllocEntry{
 		data:     data,
 		reqSize:  reqSize,
 		hasCanry: a.canaryEnabled,
@@ -722,7 +718,7 @@ func (a *Allocator) Bytes(h Handle) ([]byte, bool) {
 		return nil, false
 	}
 	ext := &bin.extents[extIdx]
-	if ext.data == nil || int(slot) >= ext.capacity || ext.gens[slot] != gen || ext.isFree(slot) {
+	if ext.data == nil || int(slot) >= ext.capacity || ext.gens[slot] != gen || ext.reqSizes[slot] == 0 {
 		bin.mu.Unlock()
 		a.staleHandles.Add(1)
 		return nil, false
@@ -788,7 +784,7 @@ func (a *Allocator) freeSharded(h Handle) error {
 		return ErrDoubleFree
 	}
 	ext := &bin.extents[extIdx]
-	if ext.data == nil || int(slot) >= ext.capacity || ext.gens[slot] != gen || ext.isFree(slot) {
+	if ext.data == nil || int(slot) >= ext.capacity || ext.gens[slot] != gen || ext.reqSizes[slot] == 0 {
 		bin.mu.Unlock()
 		a.doubleFrees.Add(1)
 		if a.strictMode {
@@ -816,7 +812,7 @@ func (a *Allocator) freeSharded(h Handle) error {
 	if ng > ext.prevGen || (ext.prevGen == uint32(handleGenMask) && ng == 1) {
 		ext.prevGen = ng
 	}
-	ext.setFree(slot)
+	ext.reqSizes[slot] = 0
 	wasFull := len(ext.free) == 0
 	ext.free = append(ext.free, uint16(slot))
 	ext.live--
@@ -826,7 +822,10 @@ func (a *Allocator) freeSharded(h Handle) error {
 			bin.removePartial(uint16(extIdx))
 		}
 		if len(bin.emptyExtIDs) >= a.maxEmptyExtBin {
-			_ = a.releaseExtentLocked(bin, uint16(extIdx))
+			if err := a.releaseExtentLocked(bin, uint16(extIdx)); err != nil {
+				// Keep failed unmaps reachable for reuse or a later Purge.
+				bin.emptyExtIDs = append(bin.emptyExtIDs, uint16(extIdx))
+			}
 		} else {
 			bin.emptyExtIDs = append(bin.emptyExtIDs, uint16(extIdx))
 		}
@@ -890,8 +889,20 @@ func (a *Allocator) freeLarge(h Handle) error {
 	return canaryErr
 }
 
+// Cached descriptors form a suffix of the LIFO free list. Leave generation
+// history intact when dropping their slot arrays.
+func (bin *classBin) discardSpares() {
+	for i := len(bin.freeExtIDs) - 1; i >= 0; i-- {
+		e := &bin.extents[bin.freeExtIDs[i]]
+		if e.free == nil {
+			break
+		}
+		*e = extent{prevGen: e.prevGen}
+	}
+}
+
 // The caller holds bin.mu. At most maxExtentsPerBin entries exist, so
-// a uint16 is sufficient. Allocation always pops from the end of the list.
+// a uint16 is sufficient. Removal repairs the moved entry.
 func (bin *classBin) addPartial(id uint16) {
 	bin.extents[id].partPos = uint16(len(bin.partialExtID))
 	bin.partialExtID = append(bin.partialExtID, id)
@@ -925,15 +936,20 @@ func (a *Allocator) Purge() int {
 			bin := &a.shards[s].classes[c]
 			bin.mu.Lock()
 			if bin.closed || len(bin.emptyExtIDs) == 0 {
+				bin.discardSpares()
 				bin.mu.Unlock()
 				continue
 			}
+			remaining := bin.emptyExtIDs[:0]
 			for _, extIdx := range bin.emptyExtIDs {
 				if err := a.releaseExtentLocked(bin, extIdx); err == nil {
 					reclaimed++
+				} else {
+					remaining = append(remaining, extIdx)
 				}
 			}
-			bin.emptyExtIDs = bin.emptyExtIDs[:0]
+			bin.discardSpares()
+			bin.emptyExtIDs = remaining
 			bin.mu.Unlock()
 		}
 	}
@@ -1017,6 +1033,7 @@ func (a *Allocator) Close() error {
 			bin := &a.shards[s].classes[c]
 			bin.mu.Lock()
 			bin.closed = true
+			bin.discardSpares()
 			for i := range bin.extents {
 				ext := &bin.extents[i]
 				if ext.data == nil {
