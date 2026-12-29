@@ -75,11 +75,10 @@ func TestElasticConcurrentRaceAndZeroAllocs(t *testing.T) {
 	var wg sync.WaitGroup
 	for id := range 16 {
 		wg.Go(func() {
-			local := new([32]byte)
 			for range 500 {
 				v := p.Get()
 				if v == nil {
-					v = local
+					v = new([32]byte)
 				}
 				v[0] = byte(id)
 				if v[0] != byte(id) {
