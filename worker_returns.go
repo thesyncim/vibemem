@@ -110,11 +110,15 @@ func (q *ReturnQueue) SubmitOne(h WorkerHandle) error {
 // Generations are checked by Drain. ErrReturnsFull leaves ownership with
 // the sender. Submissions are unordered and never wait for the owner.
 func (q *ReturnQueue) Submit(handles []WorkerHandle) error {
-	if q == nil {
-		return ErrClosed
-	}
 	if len(handles) == 1 {
 		return q.SubmitOne(handles[0])
+	}
+	return q.submitMany(handles)
+}
+
+func (q *ReturnQueue) submitMany(handles []WorkerHandle) error {
+	if q == nil {
+		return ErrClosed
 	}
 	if len(handles) == 0 || len(handles) > ReturnBatchSize {
 		return ErrInvalidSize

@@ -78,13 +78,18 @@ const (
 	workerGenMask = uint64(0xffffffff) << 32
 )
 
+// Bind a clipped view of each class's records once. A reused slot is
+// addressed by its index alone, independently of owner validation. The
+// record bytes still live in the single metadata mapping.
 type workerClass struct {
-	lanes                    [2]uint64
-	meta, prefix, limit, low uint32
-	stride, base             int
-	blockBase, blockSlots    uint32
-	high, colorMask          uint32
+	lanes                                [2]uint64
+	slots                                []byte
+	stride                               int
+	prefix, limit, blockBase, blockSlots uint32
 }
+
+// Only first use and Trim need the untouched interval [low, high).
+type workerRange struct{ low, high uint32 }
 
 // Worker is a bounded, single-owner allocator. Use one zero
 // value per event loop or goroutine. Never copy it after initialization.
@@ -97,17 +102,18 @@ type Worker struct {
 	owned, closed bool
 	shift         uint8 // log2 metadata stride, zero until bound or once closed
 	epoch         uint32
-	// Exact owner/class prefix of the sole fixed class, or the
-	// impossible class-15 prefix below. Its limit is len(meta)/8.
-	singlePrefix  uint32
-	liveBytes     int
-	allocs, frees uint64
-	scores        [256]uint8
-	classes       [16]workerClass // class 15 is a zero-capacity sentinel
-	blocks        [workerBlocks]workerBlock
+	// Zero limit disables the dedicated path on unbound, closed, adaptive
+	// and mixed workers. A single unsigned subtraction checks both the
+	// owner/class prefix and the slot limit before accessing storage.
+	singlePrefix, singleLimit uint32
+	singleStride              int
+	liveBytes                 int
+	allocs, frees, reissues   uint64
+	scores                    [64]uint8
+	ranges                    [16]workerRange
+	classes                   [16]workerClass // class 15 is a zero-capacity sentinel
+	blocks                    [workerBlocks]workerBlock
 }
-
-const workerMixedPrefix = ^uint32(0)
 
 // Init creates a worker with separate payload and metadata mappings on Unix.
 // On 64-bit Unix, mixed-size configurations above 1 MiB map payload blocks
@@ -172,14 +178,12 @@ func workerBlockTarget(payload, classes int) int {
 // Each class receives consecutive directory entries. A fixed layout
 // uses just one per class, pointing into the shared payload mapping.
 func (w *Worker) layout(c WorkerConfig, target int) {
-	shift := uint(3)
-	if c.Adaptive {
-		shift = 4
-	}
-	var p, m int
 	var base uint32
 	for class, n := range c.Slots {
 		b := &w.classes[class]
+		// A retry after a failed map or queue bind may disable a former
+		// class. Reset its virgin range even when no slots are requested.
+		w.ranges[class] = workerRange{high: n}
 		b.limit = n
 		if n == 0 {
 			continue
@@ -192,22 +196,17 @@ func (w *Worker) layout(c WorkerConfig, target int) {
 		b.blockBase, b.blockSlots = base, size
 		base += (n + size - 1) / size
 		b.prefix = uint32(c.ID)<<24 | uint32(class)<<20
-		b.base, b.meta, b.high = p, uint32(m), n
 		b.stride = width
-		b.colorMask = 0
+
 		if target != 0 && width >= 4096 {
 			// On a 4 KiB page use an odd number of 64-byte lines.
 			// A 128-byte step reaches only half the page's line offsets.
 			if osPageSize() == 4096 {
 				b.stride += 64
-				b.colorMask = 63
 			} else {
 				b.stride += 128
-				b.colorMask = 127
 			}
 		}
-		p += int(n) * width
-		m += int(n) << shift
 	}
 	w.classes[NumSizeClasses].blockBase = base
 }
@@ -219,7 +218,16 @@ func (b *workerClass) block(i uint32) uint32 { return i / b.blockSlots }
 // block. The extra space is bounded even for very large classes.
 func (b *workerClass) skew(block uint32) int {
 	// Padded classes have power-of-two widths of at least 4 KiB.
-	return int((block*b.blockSlots)&b.colorMask) * (b.stride & 4095)
+	if b.stride < 4096 {
+		return 0
+	}
+	switch b.stride & 4095 {
+	case 64:
+		return int((block*b.blockSlots)&63) * 64
+	case 128:
+		return int((block*b.blockSlots)&127) * 128
+	}
+	return 0
 }
 
 func (b *workerClass) blockBias(block uint32) int {
@@ -250,23 +258,30 @@ func (w *Worker) bind(c WorkerConfig, buf, meta []byte, owned bool) error {
 	}
 	w.payload, w.meta, w.queue, w.id = buf, meta, c.Returns, c.ID
 	w.owned = owned
-	w.singlePrefix = workerMixedPrefix
 	w.shift = 3
 	if c.Adaptive {
 		w.shift = 4
 	}
-	if buf == nil {
-		return nil
-	}
-	for _, b := range w.classes {
+	var p, m int
+	for i := range w.classes {
+		b := &w.classes[i]
 		if b.limit == 0 {
+			continue
+		}
+		endMeta := m + (int(b.limit) << w.shift)
+		b.slots = meta[m:endMeta:endMeta]
+		m = endMeta
+		if buf == nil {
 			continue
 		}
 		if !c.Adaptive && w.classes[NumSizeClasses].blockBase == 1 {
 			w.singlePrefix = b.prefix
+			w.singleLimit = b.limit
+			w.singleStride = b.stride
 		}
-		end := b.base + int(b.limit)*b.stride
-		w.blocks[b.blockBase].data = buf[b.base:end:end]
+		end := p + int(b.limit)*b.stride
+		w.blocks[b.blockBase].data = buf[p:end:end]
+		p = end
 	}
 	return nil
 }
@@ -274,17 +289,17 @@ func (w *Worker) bind(c WorkerConfig, buf, meta []byte, owned bool) error {
 // refill installs a virgin slot at the head of an empty lane. Virgin
 // metadata is zero, already the end of the chain. If mapping fails, the
 // head remains available for retry without consuming a live slot.
-func (b *workerClass) refill(lane uint8) (uint8, uint64) {
-	if b.low == b.high {
+func (b *workerClass) refill(r *workerRange, lane uint8) (uint8, uint64) {
+	if r.low == r.high {
 		lane ^= 1
 		return lane, b.lanes[lane]
 	}
-	i := b.low
+	i := r.low
 	if lane == 0 {
-		b.low++
+		r.low++
 	} else {
-		b.high--
-		i = b.high
+		r.high--
+		i = r.high
 	}
 	route := b.blockBase + b.block(i)
 	head := uint64(1)<<32 | uint64(route)<<workerSizeBits | uint64(i)
@@ -316,7 +331,7 @@ func (w *Worker) Alloc(size int) (WorkerHandle, []byte, error) { return w.AllocF
 // Opposite ends of each class serve the two lifetimes without a fixed split.
 func (w *Worker) AllocFor(stream uint8, size int) (WorkerHandle, []byte, error) {
 	if w == nil || w.shift != 3 {
-		return w.allocAdaptive(stream, size)
+		return w.allocSlow(stream, size)
 	}
 	if uint(size-1) >= MaxSizeClassBytes {
 		return 0, nil, ErrInvalidSize
@@ -325,41 +340,30 @@ func (w *Worker) AllocFor(stream uint8, size int) (WorkerHandle, []byte, error) 
 	b := &w.classes[class]
 	head := b.lanes[0]
 	if head == 0 {
-		if b.low == b.limit {
-			return 0, nil, ErrWorkerFull
-		}
-		i := b.low
-		b.low++
-		head = uint64(1)<<32 | uint64(b.blockBase+b.block(i))<<workerSizeBits | uint64(i)
-		b.lanes[0] = head
+		return w.allocSlow(stream, size)
 	}
 	i := int(head & (workerSlots - 1))
-	// Fixed layouts already have a contiguous payload and a class offset.
-	// Only growing workers need to follow the slot into the block directory.
-	data, base := w.payload, b.base
-	if data == nil {
-		route := int(head >> workerSizeBits & (workerBlocks - 1))
-		entry := &w.blocks[route]
-		if entry.data == nil {
-			if _, err := w.mapBlock(class, uint32(route)-b.blockBase); err != nil {
-				return 0, nil, err
-			}
-		}
-		data, base = entry.data, entry.bias
+	entry := &w.blocks[head>>workerSizeBits&(workerBlocks-1)]
+	start := i*b.stride + entry.bias
+	end := start + size
+	// A trimmed block has zero capacity. A valid request always ends
+	// above zero and fits a mapped block, including its cache padding.
+	if uint(end) > uint(cap(entry.data)) {
+		return w.allocSlow(stream, size)
 	}
-	// Even 15 full classes have under 128 MiB of ordinary metadata.
-	off := int(b.meta + uint32(i)*8)
-	slot := w.meta[off : off+8]
+	off := i * 8
+	slot := b.slots[off : off+8]
 	b.lanes[0] = binary.LittleEndian.Uint64(slot)
 	binary.LittleEndian.PutUint64(slot, head&^workerSizeMask|workerLive|uint64(size))
-	start := i*b.stride + base
-	end := start + size
+
 	w.allocs++
 	w.liveBytes += size
-	return WorkerHandle(head&^workerRouteMask | uint64(b.prefix)), data[start:end:end], nil
+	return WorkerHandle(head&^workerRouteMask | uint64(b.prefix)), entry.data[start:end:end], nil
 }
 
-func (w *Worker) allocAdaptive(stream uint8, size int) (WorkerHandle, []byte, error) {
+// A new slot, a trimmed block and the adaptive path all need the
+// placement state. A failed mapping leaves the head intact for retry.
+func (w *Worker) allocSlow(stream uint8, size int) (WorkerHandle, []byte, error) {
 	if w == nil || w.shift == 0 {
 		return 0, nil, ErrClosed
 	}
@@ -369,12 +373,12 @@ func (w *Worker) allocAdaptive(stream uint8, size int) (WorkerHandle, []byte, er
 	class := workerClassIndex(size)
 	b := &w.classes[class]
 	lane := uint8(0)
-	if w.scores[stream] >= 2 {
+	if w.shift == 4 && w.score(stream) >= 2 {
 		lane = 1
 	}
 	head := b.lanes[lane]
 	if head == 0 {
-		lane, head = b.refill(lane)
+		lane, head = b.refill(&w.ranges[class], lane)
 		if head == 0 {
 			return 0, nil, ErrWorkerFull
 		}
@@ -387,12 +391,14 @@ func (w *Worker) allocAdaptive(stream uint8, size int) (WorkerHandle, []byte, er
 			return 0, nil, err
 		}
 	}
-	off := int(b.meta) + i*16
-	slot := w.meta[off : off+16]
+	off := i << w.shift
+	slot := b.slots[off:]
 	b.lanes[lane] = binary.LittleEndian.Uint64(slot)
 	binary.LittleEndian.PutUint64(slot, head&^workerSizeMask|workerLive|uint64(size))
-	binary.LittleEndian.PutUint32(slot[8:], w.epoch)
-	slot[12], slot[13] = stream, lane
+	if w.shift == 4 {
+		binary.LittleEndian.PutUint32(slot[8:], w.epoch)
+		slot[12], slot[13] = stream, lane
+	}
 	start := i*b.stride + entry.bias
 	end := start + size
 	w.allocs++
@@ -409,8 +415,8 @@ func (w *Worker) slot(h WorkerHandle) (*workerClass, []byte) {
 	if i >= b.limit {
 		return nil, nil
 	}
-	off := int(b.meta) + (int(i) << w.shift)
-	return b, w.meta[off:]
+	off := int(i) << w.shift
+	return b, b.slots[off:]
 }
 
 // Compare all 32 generation bits together with the live bit. Free links
@@ -449,16 +455,35 @@ func (w *Worker) Bytes(h WorkerHandle) ([]byte, bool) {
 
 // Free releases an owner-local allocation and invalidates its generation.
 func (w *Worker) Free(h WorkerHandle) error {
+	if w != nil && uint32(h)-w.singlePrefix < w.singleLimit {
+		i := uint32(h) & (workerSlots - 1)
+		b := &w.classes[uint64(h)>>20&15]
+		off := int(i) * 8
+		slot := w.meta[off : off+8]
+		word := binary.LittleEndian.Uint64(slot)
+		if !workerMatches(word, h) {
+			return ErrDoubleFree
+		}
+		if PoisonEnabled {
+			w.poison(h, b, uint32(word)&^workerLive)
+		}
+		binary.LittleEndian.PutUint64(slot, b.lanes[0])
+		// A sole fixed class always uses block zero.
+		b.lanes[0] = nextWorkerGeneration(h) | uint64(i)
+		w.liveBytes -= int(word & workerSizeMask)
+		w.frees++
+		return nil
+	}
 	if w == nil || w.shift != 3 {
 		return w.freeAdaptive(h)
 	}
 	b := &w.classes[uint64(h)>>20&15]
-	i := uint32(h) - b.prefix
-	if i >= b.limit {
+	i := uint32(h) & (workerSlots - 1)
+	if uint32(h)-b.prefix >= b.limit {
 		return ErrDoubleFree
 	}
-	off := int(b.meta + i*8)
-	slot := w.meta[off : off+8]
+	off := int(i) * 8
+	slot := b.slots[off : off+8]
 	word := binary.LittleEndian.Uint64(slot)
 	if !workerMatches(word, h) {
 		return ErrDoubleFree
@@ -467,7 +492,14 @@ func (w *Worker) Free(h WorkerHandle) error {
 		w.poison(h, b, uint32(word)&^workerLive)
 	}
 	binary.LittleEndian.PutUint64(slot, b.lanes[0])
-	b.lanes[0] = nextWorkerGeneration(h) | word&workerRouteMask | uint64(i)
+	// The live bit sits directly below the generation. Adding it
+	// clears that bit and carries into the generation, preserving the
+	// directory index. Skip generation zero on wrap.
+	step := uint64(workerLive)
+	if h>>32 == 0xffffffff {
+		step += 1 << 32
+	}
+	b.lanes[0] = (word+step)&^workerSizeMask | uint64(i)
 	w.liveBytes -= int(word & workerSizeMask)
 	w.frees++
 	return nil
@@ -478,12 +510,12 @@ func (w *Worker) freeAdaptive(h WorkerHandle) error {
 		return ErrClosed
 	}
 	b := &w.classes[uint64(h)>>20&15]
-	i := uint32(h) - b.prefix
-	if i >= b.limit {
+	i := uint32(h) & (workerSlots - 1)
+	if uint32(h)-b.prefix >= b.limit {
 		return ErrDoubleFree
 	}
-	off := int(b.meta) + int(i)*16
-	slot := w.meta[off : off+16]
+	off := int(i) * 16
+	slot := b.slots[off : off+16]
 	word := binary.LittleEndian.Uint64(slot)
 	if !workerMatches(word, h) {
 		return ErrDoubleFree
@@ -499,14 +531,22 @@ func (w *Worker) freeAdaptive(h WorkerHandle) error {
 	return nil
 }
 
+// Four independent two-bit saturating counters fit in a byte.
+func (w *Worker) score(stream uint8) uint8 {
+	return w.scores[stream>>2] >> ((stream & 3) * 2) & 3
+}
+
 func (w *Worker) observe(slot []byte) uint8 {
 	stream := slot[12]
 	age := w.epoch - binary.LittleEndian.Uint32(slot[8:])
+	score := w.score(stream)
 	if age >= 2 {
-		w.scores[stream] = min(3, w.scores[stream]+2)
-	} else if w.scores[stream] != 0 {
-		w.scores[stream]--
+		score = min(3, score+2)
+	} else if score != 0 {
+		score--
 	}
+	shift := (stream & 3) * 2
+	w.scores[stream>>2] = w.scores[stream>>2]&^(3<<shift) | score<<shift
 	return slot[13]
 }
 
@@ -532,16 +572,8 @@ func nextWorkerGeneration(h WorkerHandle) uint64 {
 // also submit the handle to ReturnQueue. The old handle and views expire
 // on success. As with Alloc, the buffer may contain data from its last use.
 func (w *Worker) Reissue(h WorkerHandle) (WorkerHandle, []byte, error) {
-	if w == nil || w.shift == 0 {
-		return 0, nil, ErrClosed
-	}
-	// Dedicated workers have no block bias or metadata displacement.
-	// Validate the prefix first so the class bits give the exact stride.
-	if w.singlePrefix != workerMixedPrefix {
+	if w != nil && uint32(h)-w.singlePrefix < w.singleLimit {
 		i := uint32(h) & (workerSlots - 1)
-		if uint32(h)-w.singlePrefix >= uint32(len(w.meta)/8) {
-			return 0, nil, ErrStaleHandle
-		}
 		off := int(i) * 8
 		slot := w.meta[off : off+8]
 		word := binary.LittleEndian.Uint64(slot)
@@ -558,11 +590,13 @@ func (w *Worker) Reissue(h WorkerHandle) (WorkerHandle, []byte, error) {
 			step += 1 << 32
 		}
 		binary.LittleEndian.PutUint64(slot, word+step)
-		w.allocs++
-		w.frees++
-		start := int(i) << (6 + (uint32(h) >> 20 & 15))
+		w.reissues++
+		start := int(i) * w.singleStride
 		end := start + int(word&workerSizeMask)
 		return h + WorkerHandle(step), w.payload[start:end:end], nil
+	}
+	if w == nil || w.shift == 0 {
+		return 0, nil, ErrClosed
 	}
 	return w.reissueGeneral(h)
 }
@@ -573,8 +607,8 @@ func (w *Worker) reissueGeneral(h WorkerHandle) (WorkerHandle, []byte, error) {
 	if i >= b.limit {
 		return 0, nil, ErrStaleHandle
 	}
-	off := int(b.meta) + (int(i) << w.shift)
-	slot := w.meta[off:]
+	off := int(i) << w.shift
+	slot := b.slots[off:]
 	word := binary.LittleEndian.Uint64(slot)
 	if !workerMatches(word, h) {
 		return 0, nil, ErrStaleHandle
@@ -591,8 +625,7 @@ func (w *Worker) reissueGeneral(h WorkerHandle) (WorkerHandle, []byte, error) {
 	// Match the width of future validation loads. A partial write to
 	// the high four bytes can stall a subsequent eight-byte read.
 	binary.LittleEndian.PutUint64(slot, gen|uint64(uint32(word)))
-	w.allocs++
-	w.frees++
+	w.reissues++
 	entry := &w.blocks[info>>workerSizeBits]
 	start := int(i)*b.stride + entry.bias
 	end := start + int(info&workerSizeMask)
@@ -620,7 +653,13 @@ func (w *Worker) Stats() WorkerStats {
 			p += cap(block.data)
 		}
 	}
-	return WorkerStats{int(w.allocs - w.frees), w.liveBytes, p, cap(w.meta), w.allocs, w.frees}
+	// Reissue contributes equally to both totals, even across a
+	// uint64 wrap. It never changes the live count or requested bytes.
+	return WorkerStats{
+		LiveObjects: int(w.allocs - w.frees), LiveBytes: w.liveBytes,
+		PayloadBytes: p, MetadataBytes: cap(w.meta),
+		Allocs: w.allocs + w.reissues, Frees: w.frees + w.reissues,
+	}
 }
 
 // Close refuses to unmap outstanding views. Drain remote returns first.
@@ -637,7 +676,11 @@ func (w *Worker) Close() error {
 			return ErrReturnsPending
 		}
 		w.closed = true
+		w.singleLimit = 0
 		w.shift = 0
+		for i := range w.classes {
+			w.classes[i].slots = nil
+		}
 	}
 	for i := range w.blocks {
 		data := w.blocks[i].data

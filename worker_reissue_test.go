@@ -47,7 +47,7 @@ func TestWorkerReissue(t *testing.T) {
 		}
 		hs[i] = h
 	}
-	if s := w.Stats(); s.Allocs != 40 || s.Frees != 20 || s.LiveObjects != 20 || s.LiveBytes != 20*65536-190 || w.scores[3] < 2 {
+	if s := w.Stats(); s.Allocs != 40 || s.Frees != 20 || s.LiveObjects != 20 || s.LiveBytes != 20*65536-190 || w.score(3) < 2 {
 		t.Fatal(s)
 	}
 	if err := w.Close(); err != ErrLeakDetected {

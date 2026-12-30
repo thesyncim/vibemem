@@ -64,12 +64,12 @@ func TestWorkerHandlePrefixAndFreeLinks(t *testing.T) {
 // Check the worst case per block. Comparing a single benchmark's peak
 // would miss growth for sparse configurations or partially filled blocks.
 func TestWorkerMemoryBudget(t *testing.T) {
-	limit := uintptr(3432)
+	limit := uintptr(3424)
 	if bits.UintSize == 32 {
 		limit = 2236
 	}
 	if w, q := reflect.TypeFor[Worker]().Size(), reflect.TypeFor[ReturnQueue]().Size(); w > limit || q > 2176 {
-		t.Fatalf("control storage exceeds v0.4.1: worker %d, queue %d", w, q)
+		t.Fatalf("control storage exceeds v0.4.2: worker %d, queue %d", w, q)
 	}
 	if bits.UintSize != 64 {
 		return
@@ -210,5 +210,73 @@ func TestWorkerAccountingWrap(t *testing.T) {
 	}
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Exercise every bit pair with neighbors at different saturation levels.
+func TestWorkerStreamScores(t *testing.T) {
+	var w Worker
+	c := workerConfig(64, 2)
+	c.Adaptive = true
+	if err := w.InitFixed(c); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	var want [256]uint8
+	for step := range 256 * 8 {
+		stream := uint8(step * 131)
+		h, _, err := w.AllocFor(stream, 43)
+		if err != nil {
+			t.Fatal(step, err)
+		}
+		if (step/256+int(stream))%5 < 2 {
+			w.AdvanceEpoch()
+			w.AdvanceEpoch()
+			want[stream] = min(3, want[stream]+2)
+		} else if want[stream] > 0 {
+			want[stream]--
+		}
+		if err := w.Free(h); err != nil {
+			t.Fatal(step, err)
+		}
+		for id, score := range want {
+			if got := w.score(uint8(id)); got != score {
+				t.Fatalf("step %d stream %d changed score %d to %d, want %d", step, stream, id, got, score)
+			}
+		}
+	}
+}
+
+func TestWorkerClassTables(t *testing.T) {
+	for _, adaptive := range []bool{false, true} {
+		c := WorkerConfig{ID: 255, Adaptive: adaptive}
+		c.Slots[0], c.Slots[3], c.Slots[7] = 3, 5, 7
+		p, m, _ := c.Layout()
+		region := make([]byte, p+m+2)
+		region[0], region[len(region)-1] = 37, 41
+		var w Worker
+		if err := w.InitRegion(c, region[1:]); err != nil {
+			t.Fatal(err)
+		}
+		off := p + 1
+		for class, n := range c.Slots {
+			table := w.classes[class].slots
+			size := int(n) << w.shift
+			if len(table) != size || cap(table) != size || size > 0 && &table[0] != &region[off] {
+				t.Fatalf("class %d table bounds", class)
+			}
+			off += size
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for i, b := range w.classes {
+			if b.slots != nil {
+				t.Fatalf("class %d still borrows metadata", i)
+			}
+		}
+		if region[0] != 37 || region[len(region)-1] != 41 {
+			t.Fatal("guard byte changed")
+		}
 	}
 }

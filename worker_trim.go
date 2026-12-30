@@ -14,11 +14,13 @@ func (w *Worker) Trim() (int, error) {
 		return 0, nil
 	}
 	total := 0
+	base := 0
 	for class := range w.classes {
 		b := &w.classes[class]
 		if b.limit == 0 {
 			continue
 		}
+		r := &w.ranges[class]
 		for block := uint32(0); block*b.blockSlots < b.limit; block++ {
 			data := w.blocks[b.blockBase+block].data
 			if data == nil {
@@ -31,17 +33,18 @@ func (w *Worker) Trim() (int, error) {
 				// Fixed classes share the initial mapping. Align advice relative to
 				// that mapping even when the class begins in the middle of a page.
 				data = w.payload
-				start = b.base
+				start = base
+				base += int(b.limit) * b.stride
 			}
 			end := start + int(last-first)*b.stride
 			idle := start
 			for i := first; i < last; i++ {
-				if i >= b.low && i < b.high {
-					i = b.high - 1
+				if i >= r.low && i < r.high {
+					i = r.high - 1
 					continue
 				}
-				off := int(b.meta) + (int(i) << w.shift)
-				n := binary.LittleEndian.Uint32(w.meta[off:])
+				off := int(i) << w.shift
+				n := binary.LittleEndian.Uint32(b.slots[off:])
 				if n&workerLive == 0 {
 					continue
 				}

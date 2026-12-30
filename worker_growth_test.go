@@ -596,3 +596,56 @@ func TestReturnQueuePausedLaneReuse(t *testing.T) {
 		}
 	}
 }
+
+// Exercise the carry out of the live bit with the largest request,
+// a nonzero route in the mixed case and a generation that must skip zero.
+func TestWorkerGenerationCarry(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		c := workerConfig(MaxSizeClassBytes, 2)
+		c.ID = 255
+		if mixed {
+			c.Slots[0] = 1
+		}
+		var w Worker
+		if err := w.Init(c); err != nil {
+			t.Fatal(err)
+		}
+		h, _, err := w.Alloc(MaxSizeClassBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, renew := range []bool{true, false} {
+			_, slot := w.slot(h)
+			binary.LittleEndian.PutUint32(slot[4:], ^uint32(0))
+			old := h | WorkerHandle(workerGenMask)
+			var p []byte
+			if renew {
+				h, p, err = w.Reissue(old)
+			} else {
+				if err := w.Free(old); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := w.Trim(); err != nil {
+					t.Fatal(err)
+				}
+				h, p, err = w.Alloc(MaxSizeClassBytes)
+			}
+			if err != nil || h>>32 != 1 || uint32(h) != uint32(old) || len(p) != MaxSizeClassBytes {
+				t.Fatalf("mixed=%t renew=%t h=%x size=%d err=%v", mixed, renew, h, len(p), err)
+			}
+			if err := w.Free(old); err != ErrDoubleFree {
+				t.Fatal("old generation", err)
+			}
+			p[0], p[len(p)-1] = 17, 73
+			if b, ok := w.Bytes(h); !ok || b[0] != 17 || b[len(b)-1] != 73 {
+				t.Fatal("invalid route")
+			}
+		}
+		if err := w.Free(h); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

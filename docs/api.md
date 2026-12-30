@@ -392,6 +392,12 @@ per class. The hard limits are the same in all three modes.
 | `InitFixed` | Requests cannot tolerate new mappings | Reserves the full payload and metadata at startup, as in the original Worker. Each Unix mapping is page-rounded. Other targets use heap slices. |
 | `InitRegion` | Existing memory budget or lease | Borrows exclusive storage of at least the sum returned by `Layout`. Only metadata is cleared. Keep the lease through `Close`. |
 
+Each ordinary slot needs eight bytes of metadata. Adaptive placement uses
+sixteen. The Worker binds a disjoint metadata slice to each configured class
+at initialization. Each slice refers to the same underlying metadata region.
+A failed initialization leaves the Worker available for a retry with a
+different configuration. A successful Close permanently ends its lifetime.
+
 On-demand mapping can fail on first use or after trimming. The slot stays
 available for retry. This path can enter the OS and incur Go runtime bookkeeping.
 If every slot is used, cache spacing and page rounding can cost more address
@@ -414,8 +420,8 @@ the Worker and queue objects. Buffer contents can include previous data.
    or handles across worker lifetimes. The 32-bit generation wraps and skips zero.
    Handles are for trusted callers.
 
-Adaptive doubles per-slot storage from 8 to 16 bytes. Pass stable stream IDs
-to AllocFor and call AdvanceEpoch at meaningful application boundaries.
+For adaptive placement, pass stable stream IDs to AllocFor and call
+AdvanceEpoch at meaningful application boundaries.
 Trim unmaps empty on-demand blocks and advises whole idle pages in retained
 Unix mappings. It returns the sum of unmapped and advised bytes. Advice may
 repeat. Compare Stats before and after Trim to measure address space returned.
