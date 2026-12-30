@@ -247,7 +247,22 @@ func TestWorkerStreamScores(t *testing.T) {
 	}
 }
 
-func TestWorkerClassTables(t *testing.T) {
+// Class records and placement state are embedded in Worker. A slice or
+// pointer in either record would add a GC root slot for every class.
+func TestWorkerClassStorage(t *testing.T) {
+	for _, typ := range []reflect.Type{reflect.TypeFor[workerClass](), reflect.TypeFor[workerRange]()} {
+		if typ.Size() > 32 {
+			t.Fatalf("%v uses %d bytes", typ, typ.Size())
+		}
+		for field := range typ.NumField() {
+			f := typ.Field(field)
+			switch f.Type.Kind() {
+			case reflect.Int, reflect.Uint32, reflect.Uint64:
+			default:
+				t.Fatalf("%v.%s must stay a scalar, got %v", typ, f.Name, f.Type)
+			}
+		}
+	}
 	for _, adaptive := range []bool{false, true} {
 		c := WorkerConfig{ID: 255, Adaptive: adaptive}
 		c.Slots[0], c.Slots[3], c.Slots[7] = 3, 5, 7
@@ -258,22 +273,38 @@ func TestWorkerClassTables(t *testing.T) {
 		if err := w.InitRegion(c, region[1:]); err != nil {
 			t.Fatal(err)
 		}
-		off := p + 1
+		var handles []WorkerHandle
+		off := 0
 		for class, n := range c.Slots {
-			table := w.classes[class].slots
-			size := int(n) << w.shift
-			if len(table) != size || cap(table) != size || size > 0 && &table[0] != &region[off] {
-				t.Fatalf("class %d table bounds", class)
+			if n == 0 {
+				continue
 			}
-			off += size
+			if int(w.classes[class].meta) != off {
+				t.Fatalf("class %d starts at %d, want %d", class, w.classes[class].meta, off)
+			}
+			for i := range n {
+				h, _, err := w.AllocFor(uint8(i), sizeClassTable[class])
+				if err != nil {
+					t.Fatal(err)
+				}
+				handles = append(handles, h)
+				_, slot := w.slot(h)
+				if &slot[0] != &region[p+1+off] {
+					t.Fatalf("class %d slot %d", class, i)
+				}
+				off += 1 << w.shift
+			}
+		}
+		if off != m {
+			t.Fatalf("covered %d of %d bytes", off, m)
+		}
+		for _, h := range handles {
+			if err := w.Free(h); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := w.Close(); err != nil {
 			t.Fatal(err)
-		}
-		for i, b := range w.classes {
-			if b.slots != nil {
-				t.Fatalf("class %d still borrows metadata", i)
-			}
 		}
 		if region[0] != 37 || region[len(region)-1] != 41 {
 			t.Fatal("guard byte changed")

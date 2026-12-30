@@ -393,8 +393,9 @@ per class. The hard limits are the same in all three modes.
 | `InitRegion` | Existing memory budget or lease | Borrows exclusive storage of at least the sum returned by `Layout`. Only metadata is cleared. Keep the lease through `Close`. |
 
 Each ordinary slot needs eight bytes of metadata. Adaptive placement uses
-sixteen. The Worker binds a disjoint metadata slice to each configured class
-at initialization. Each slice refers to the same underlying metadata region.
+sixteen. The Worker stores offsets into a single metadata region.
+Ordinary reuse needs only the primary free head for the size class. Adaptive
+workers can draw from a second free head for long-lived allocations.
 A failed initialization leaves the Worker available for a retry with a
 different configuration. A successful Close permanently ends its lifetime.
 

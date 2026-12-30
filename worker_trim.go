@@ -22,7 +22,7 @@ func (w *Worker) Trim() (int, error) {
 		}
 		r := &w.ranges[class]
 		for block := uint32(0); block*b.blockSlots < b.limit; block++ {
-			data := w.blocks[b.blockBase+block].data
+			data := w.blocks[r.blockBase+block].data
 			if data == nil {
 				continue
 			}
@@ -43,8 +43,8 @@ func (w *Worker) Trim() (int, error) {
 					i = r.high - 1
 					continue
 				}
-				off := int(i) << w.shift
-				n := binary.LittleEndian.Uint32(b.slots[off:])
+				off := int(b.meta) + (int(i) << w.shift)
+				n := binary.LittleEndian.Uint32(w.meta[off:])
 				if n&workerLive == 0 {
 					continue
 				}
@@ -60,7 +60,7 @@ func (w *Worker) Trim() (int, error) {
 				if err := mmapRelease(data); err != nil {
 					return total, err
 				}
-				w.blocks[b.blockBase+block] = workerBlock{}
+				w.blocks[r.blockBase+block] = workerBlock{}
 				total += cap(data)
 				continue
 			}

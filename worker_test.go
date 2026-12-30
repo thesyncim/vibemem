@@ -47,7 +47,7 @@ func TestWorkerBoundaries(t *testing.T) {
 			for j, h := range hs {
 				p, ok := w.Bytes(h)
 				if !ok || len(p) != size-j || p[0] != byte(i) || p[len(p)-1] != byte(j) {
-					t.Fatalf("mapping adaptive=%v class=%d j=%d h=%x ok=%t len=%d slot=%x", adaptive, i, j, h, ok, len(p), w.classes[i].slots[:24])
+					t.Fatalf("mapping adaptive=%v class=%d j=%d h=%x ok=%t len=%d slot=%x", adaptive, i, j, h, ok, len(p), w.meta[w.classes[i].meta:w.classes[i].meta+24])
 				}
 				if _, ok := w.Bytes(h ^ (1 << 24)); ok {
 					t.Fatal("wrong owner")

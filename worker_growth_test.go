@@ -267,15 +267,15 @@ func TestWorkerBlockArithmetic(t *testing.T) {
 		}
 		w.layout(c, workerBlockTarget(p, NumSizeClasses))
 		var next uint32
-		for _, b := range w.classes {
-			if b.blockBase != next {
+		for class, b := range w.classes {
+			if w.ranges[class].blockBase != next {
 				t.Fatal("overlapping directory", next, b)
 			}
 			for first := uint32(0); first < b.limit; first += b.blockSlots {
 				end := min(first+b.blockSlots, b.limit)
 				for _, i := range []uint32{first, end - 1} {
 					block := b.block(i)
-					if block != i/b.blockSlots || b.blockBase+block != next || next >= workerBlocks {
+					if block != i/b.blockSlots || w.ranges[class].blockBase+block != next || next >= workerBlocks {
 						t.Fatal(i, block, b)
 					}
 					if int(i)*b.stride+b.blockBias(block) != b.skew(block)+int(i-first)*b.stride {
