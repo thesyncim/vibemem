@@ -1,10 +1,10 @@
 # vibemem
 
-A pure-Go, zero-CGO off-heap memory management suite modeled on `jemalloc`, with lifecycle tracking (`memlife`), mmap-backed scratch spilling (`spill`), bounded scratch buffer leasing (`scratchlease`), anonymous metadata blocks (`storemem`), immutable slab arenas / generational slice recyclers (`arena`), pooled anonymous mmap arenas (`arenapool`), a fixed-budget S3-FIFO/CLOCK buffer pool (`pagecache`), an external merge-sort engine (`extsort`), cache-line-isolated generation leases and dirty-set reconciliation (`genlease`), and pointer-free arena-backed key/value interning (`intern`).
+A pure-Go, zero-CGO off-heap memory management suite modeled on `jemalloc`, with lifecycle tracking (`memlife`), mmap-backed scratch spilling (`spill`), bounded scratch buffer leasing (`scratchlease`), anonymous metadata blocks (`storemem`), immutable slab arenas / generational slice recyclers (`arena`), pooled anonymous mmap arenas (`arenapool`), a fixed-budget S3-FIFO/CLOCK buffer pool (`pagecache`), an external merge-sort engine (`extsort`), cache-line-isolated generation leases and dirty-set reconciliation (`genlease`), pointer-free arena-backed key/value interning (`intern`), and restartable online generation-migration primitives (`genmigrate`).
 
 - **Zero CGO** across all packages
-- **Zero `"unsafe"` imports** in `vibemem`, `memlife`, `scratchlease`, `storemem`, `arena`, `pagecache`, `extsort`, `genlease`, and `intern`; `spill` isolates `"unsafe"` to 2 Unix `mmap` files (`spill/mmap_unix.go`, `spill/trim_darwin.go`), and `arenapool` isolates `"unsafe"` to `arenapool/pool_unix.go` (`mincore` + pointer identity)
-- **Minimal dependencies**: `golang.org/x/sys` (`v0.47.0`), `github.com/thesyncim/vibekit` (`v0.2.0`, `bufpoison`), `github.com/thesyncim/vibejson` (`v0.11.1`, `x/byteview`, `x/keyhash`)
+- **Zero `"unsafe"` imports** in `vibemem`, `memlife`, `scratchlease`, `storemem`, `arena`, `pagecache`, `extsort`, `genlease`, `intern`, and `genmigrate`; `spill` isolates `"unsafe"` to 2 Unix `mmap` files (`spill/mmap_unix.go`, `spill/trim_darwin.go`), and `arenapool` isolates `"unsafe"` to `arenapool/pool_unix.go` (`mincore` + pointer identity)
+- **Minimal dependencies**: `golang.org/x/sys` (`v0.51.0`), `github.com/thesyncim/vibekit` (`v0.10.0`, `bufpoison`, `holepunch`, `pagechecksum`, `pageio`), `github.com/thesyncim/vibejson` (`v0.11.1`, `x/byteview`, `x/keyhash`)
 - **GC-invisible storage**: anonymous `mmap` extents on Unix (Go-heap fallback on `!unix`)
 - **OS RSS reclamation**: `munmap` on idle extent decay, `Purge()`, and `Close()`
 - **SIMD acceleration** (`GOEXPERIMENT=simd`, Go 1.27 `simd/archsimd`): NEON 128-bit (`arm64`) and runtime-guarded AVX2 256-bit (`amd64`) kernels for buffer poisoning and keyed canary verification
@@ -32,6 +32,7 @@ A pure-Go, zero-CGO off-heap memory management suite modeled on `jemalloc`, with
 | `github.com/thesyncim/vibemem/extsort` | None | Stdlib-only external merge-sort engine with pluggable `PageCodec` (`DefaultCodec` CRC32C), bounded `RunBuilder`, 64-level `RunSet` binary merge ladder, multi-pass `MergeRuns`, and `ForEachMerged` |
 | `github.com/thesyncim/vibemem/genlease` | None | Stdlib-only bounded generation-lease table with lazily allocated 4 KiB blocks (128 B cache-line-isolated slots) and fixed-memory coalescing `DirtySet` reconciliation |
 | `github.com/thesyncim/vibemem/intern` | None | Pointer-free arena-backed `KeyInterner` (decoded-content JSON key interning with `HashKeys` fast path), `ValueInterner` (with occurrence counts), and `SeenSet` |
+| `github.com/thesyncim/vibemem/genmigrate` | None | Restartable online generation-migration primitives: dual-slot `SGMIGR00` `Manifest`/`ManifestStore` with fault injection, staging extent chain & allocator, normalized retirement lists, `ChainedSink`, `DirtySet` reconciliation, `extsort`-backed exact-index run builder/merger, streaming leaf emission, catalog staging, and install validation |
 
 ## Components (root package `vibemem`)
 
