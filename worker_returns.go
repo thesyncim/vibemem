@@ -10,22 +10,23 @@ const ReturnBatchSize = 32
 
 const (
 	returnLanes         = 8
-	reservedMask uint64 = 1<<returnLanes - 1
-	inlineBit    uint64 = 1 << (returnLanes - 1)
-	// A valid inline return has nonzero generation and owns inlineBit.
-	queueClosed uint64 = 1 << returnLanes
+	frontLane           = returnLanes - 1
+	reservedMask uint64 = 1<<frontLane - 1
+	queueClosed  uint64 = 1 << frontLane
+	drainStep    uint64 = queueClosed << 1
+	frontCopying uint64 = ReturnBatchSize + 1
 )
 
 // ReturnQueue is a bounded multi-producer, single-consumer inbox. Supply a
 // zero value at Worker initialization. Never copy or rebind it. One atomic
-// word holds eight reservations and a complete single return, omitting the
-// redundant owner byte. For each other lane a single atomic word publishes
-// either a complete handle (nonzero generation) or a batch length (1..32).
+// mailbox holds a complete handle or the status of a batch. The remaining
+// seven lanes share a reservation mask and a drain sequence number.
 type ReturnQueue struct {
+	front atomic.Uint64
 	state atomic.Uint64
 	upper atomic.Uint32 // largest valid low word for this owner, zero until bound
-	_     uint32
-	ready [returnLanes]atomic.Uint64
+	seen  uint32        // owner-only, one bit per overflow lane
+	ready [frontLane]atomic.Uint64
 	_     [48]byte
 	slots [returnLanes][ReturnBatchSize]WorkerHandle
 }
@@ -34,11 +35,37 @@ func (q *ReturnQueue) bind(id uint8) bool {
 	return q.upper.CompareAndSwap(0, uint32(id)<<24|(NumSizeClasses<<20-1))
 }
 
-func (q *ReturnQueue) shutdown() bool { return q.state.CompareAndSwap(0, queueClosed) }
+// Only the owner can close or drain. Seal the mailbox first. A producer
+// seeing the seal may still reserve an overflow lane until the final CAS.
+// If it wins, restore the empty mailbox and leave the queue open.
+func (q *ReturnQueue) shutdown() bool {
+	state := q.state.Load()
+	if state&reservedMask != 0 || !q.front.CompareAndSwap(0, queueClosed) {
+		return false
+	}
+	if q.state.CompareAndSwap(state, queueClosed) {
+		return true
+	}
+	q.front.Store(0)
+	return false
+}
 
 func validReturn(h WorkerHandle, upper uint32) bool {
 	// Every valid low word lies in one consecutive range of 15 classes.
 	return upper-uint32(h) < NumSizeClasses<<20 && h>>32 != 0
+}
+
+// Borrow the high bit of the redundant owner byte for a publication
+// phase. Batch lengths also leave this bit unused. The owner restores it
+// from its own ID for singletons and masks it out of batch lengths.
+const phaseBit = uint64(1) << 31
+
+// Only the producer holding the reservation writes this lane. It cannot
+// toggle the phase twice without an intervening drain, since only the
+// owner can release its reservation. An old word can safely stay in place.
+func (q *ReturnQueue) publishLane(i int, msg uint64) {
+	prev := q.ready[i].Load()
+	q.ready[i].Store(msg&^phaseBit | ^prev&phaseBit)
 }
 
 // SubmitOne transfers one handle using the same ownership rules as Submit.
@@ -46,35 +73,34 @@ func (q *ReturnQueue) SubmitOne(h WorkerHandle) error {
 	if q == nil {
 		return ErrClosed
 	}
-	state := q.state.Load()
 	upper := q.upper.Load()
-	if upper == 0 || state == queueClosed {
+	if upper == 0 {
 		return ErrClosed
 	}
 	if !validReturn(h, upper) {
+		if q.state.Load() == queueClosed {
+			return ErrClosed
+		}
 		return ErrStaleHandle
 	}
-	// Keep the generation in place. Move the class and slot into bits 8..31.
-	msg := uint64(h)&workerGenMask | uint64(uint32(h)<<8) | inlineBit
+	if q.front.Load() == 0 && q.front.CompareAndSwap(0, uint64(h)) {
+		return nil
+	}
 	for {
-		if state&inlineBit == 0 {
-			if q.state.CompareAndSwap(state, state|msg) {
-				return nil
-			}
-		} else {
-			free := ^state & reservedMask
-			if free == 0 {
-				return ErrReturnsFull
-			}
-			claim := free & -free
-			if q.state.CompareAndSwap(state, state|claim) {
-				q.ready[bits.TrailingZeros64(claim)].Store(uint64(h))
-				return nil
-			}
-		}
-		state = q.state.Load()
+		state := q.state.Load()
 		if state == queueClosed {
 			return ErrClosed
+		}
+		free := ^state & reservedMask
+		// With all seven lanes occupied the mailbox may have opened
+		// again. Share the full-queue retry with batch senders.
+		if free == 0 {
+			return q.publish(nil, uint64(h))
+		}
+		claim := free & -free
+		if q.state.CompareAndSwap(state, state|claim) {
+			q.publishLane(bits.TrailingZeros64(claim), uint64(h))
+			return nil
 		}
 	}
 }
@@ -102,19 +128,40 @@ func (q *ReturnQueue) Submit(handles []WorkerHandle) error {
 			return ErrStaleHandle
 		}
 	}
+	return q.publish(handles, frontCopying)
+}
+
+// Batches prefer overflow lanes, leaving the mailbox available for a
+// singleton. If those seven lanes are busy, either kind can take the last
+// lane. Recheck the sequence on failure: a drain can release and refill
+// the same mask between the two observations.
+func (q *ReturnQueue) publish(batch []WorkerHandle, msg uint64) error {
 	for {
 		state := q.state.Load()
 		if state == queueClosed {
 			return ErrClosed
 		}
-		available := ^state & reservedMask
-		if available == 0 {
-			return ErrReturnsFull
+		free := ^state & reservedMask
+		if free == 0 {
+			if q.front.CompareAndSwap(0, msg) {
+				if msg == frontCopying {
+					n := copy(q.slots[frontLane][:], batch)
+					q.front.Store(uint64(n))
+				}
+				return nil
+			}
+			if q.state.Load() == state {
+				return ErrReturnsFull
+			}
+			continue
 		}
-		i := bits.TrailingZeros64(available)
-		if q.state.CompareAndSwap(state, state|1<<i) {
-			n := copy(q.slots[i][:], handles)
-			q.ready[i].Store(uint64(n))
+		claim := free & -free
+		if q.state.CompareAndSwap(state, state|claim) {
+			i := bits.TrailingZeros64(claim)
+			if msg == frontCopying {
+				msg = uint64(copy(q.slots[i][:], batch))
+			}
+			q.publishLane(i, msg)
 			return nil
 		}
 	}
@@ -131,62 +178,67 @@ func (w *Worker) Drain() (int, error) {
 	if q == nil {
 		return 0, nil
 	}
-	state := q.state.Load()
-	if state == 0 {
-		return 0, nil
-	}
-	pending := state & reservedMask
-	var clearMask uint64
-	n := 0
-	var first error
-	if state>>32 != 0 {
-		h := WorkerHandle(state&workerGenMask | uint64(w.id)<<24 | uint64(uint32(state)>>8))
-		// The snapshot contains the entire handle. Release its lane before
-		// touching local metadata so the next producer can publish inline.
-		if pending == inlineBit {
-			q.state.And(reservedMask ^ inlineBit)
-			if err := w.Free(h); err != nil {
+	msg := q.front.Load()
+	pending := q.state.Load() & reservedMask
+	if pending == 0 {
+		if msg == 0 || msg == frontCopying {
+			return 0, nil
+		}
+		if msg>>32 != 0 {
+			// The snapshot owns the whole message. No producer can change
+			// this nonzero word, so a plain atomic store releases the lane.
+			q.front.Store(0)
+			if err := w.Free(WorkerHandle(msg)); err != nil {
 				return 0, err
 			}
 			return 1, nil
 		}
-		if first = w.Free(h); first == nil {
-			n++
-		}
-		clearMask = ^reservedMask | inlineBit
-		pending &^= inlineBit
 	}
+	return w.drainMany(q, msg, pending)
+}
+
+func (w *Worker) drainMany(q *ReturnQueue, msg, pending uint64) (int, error) {
+	var first error
+	n := 0
+	consume := func(h WorkerHandle) {
+		if err := w.Free(h); err == nil {
+			n++
+		} else if first == nil {
+			first = err
+		}
+	}
+	if msg>>32 != 0 {
+		q.front.Store(0)
+		consume(WorkerHandle(msg))
+	} else if msg != 0 && msg != frontCopying {
+		for _, h := range q.slots[frontLane][:msg] {
+			consume(h)
+		}
+		q.front.Store(0)
+	}
+	var released uint64
 	for pending != 0 {
 		i := bits.TrailingZeros64(pending)
 		pending &= pending - 1
-		// Only the owner clears a publication. Its reservation stays set
-		// until the entire batch has been consumed, so no exchange is needed.
 		word := q.ready[i].Load()
-		if word == 0 {
-			continue // producer has reserved the lane but has not published it
+		if (uint32(word) >> 31) == q.seen>>i&1 {
+			continue // reserved, not yet published
 		}
 		if word>>32 != 0 {
-			if err := w.Free(WorkerHandle(word)); err == nil {
-				n++
-			} else if first == nil {
-				first = err
-			}
+			consume(WorkerHandle(word&^phaseBit | uint64(w.id&128)<<24))
 		} else {
-			for _, h := range q.slots[i][:word] {
-				if err := w.Free(h); err == nil {
-					n++
-				} else if first == nil {
-					first = err
-				}
+			for _, h := range q.slots[i][:word&^phaseBit] {
+				consume(h)
 			}
 		}
-		q.ready[i].Store(0)
-		clearMask |= 1 << i
+		released |= 1 << i
 	}
-	// Keep reservations until all reads finish. A concurrent submission
-	// into any other lane (including the inline lane) survives this clear.
-	if clearMask != 0 {
-		q.state.And(^clearMask)
+	if released != 0 {
+		q.seen ^= uint32(released)
+		// Only the owner clears reservations. Subtracting a subset of
+		// the set bits cannot borrow from a concurrent producer's bit.
+		// Advance the sequence in the same atomic operation.
+		q.state.Add(drainStep - released)
 	}
 	return n, first
 }

@@ -95,14 +95,19 @@ type Worker struct {
 	queue         *ReturnQueue
 	id            uint8
 	owned, closed bool
-	shift         uint // log2 metadata stride, zero until bound or once closed
+	shift         uint8 // log2 metadata stride, zero until bound or once closed
 	epoch         uint32
+	// Exact owner/class prefix of the sole fixed class, or the
+	// impossible class-15 prefix below. Its limit is len(meta)/8.
+	singlePrefix  uint32
 	liveBytes     int
 	allocs, frees uint64
 	scores        [256]uint8
 	classes       [16]workerClass // class 15 is a zero-capacity sentinel
 	blocks        [workerBlocks]workerBlock
 }
+
+const workerMixedPrefix = ^uint32(0)
 
 // Init creates a worker with separate payload and metadata mappings on Unix.
 // On 64-bit Unix, mixed-size configurations above 1 MiB map payload blocks
@@ -245,6 +250,7 @@ func (w *Worker) bind(c WorkerConfig, buf, meta []byte, owned bool) error {
 	}
 	w.payload, w.meta, w.queue, w.id = buf, meta, c.Returns, c.ID
 	w.owned = owned
+	w.singlePrefix = workerMixedPrefix
 	w.shift = 3
 	if c.Adaptive {
 		w.shift = 4
@@ -255,6 +261,9 @@ func (w *Worker) bind(c WorkerConfig, buf, meta []byte, owned bool) error {
 	for _, b := range w.classes {
 		if b.limit == 0 {
 			continue
+		}
+		if !c.Adaptive && w.classes[NumSizeClasses].blockBase == 1 {
+			w.singlePrefix = b.prefix
 		}
 		end := b.base + int(b.limit)*b.stride
 		w.blocks[b.blockBase].data = buf[b.base:end:end]
@@ -295,7 +304,7 @@ func (w *Worker) mapBlock(class int, block uint32) ([]byte, error) {
 
 // For validated requests, round up to a power of two and map 1..64 to
 // class zero. The low nibble always indexes the 16-entry class directory.
-func workerClassIndex(size int) int { return (bits.Len32(uint32(size-1)|63) - 6) & 15 }
+func workerClassIndex(size int) int { return bits.Len32(uint32(size-1)>>6) & 15 }
 
 // Alloc requests a clipped buffer on the default stream. Class exhaustion
 // returns ErrWorkerFull. With Init a cold block can return a mapping error
@@ -338,7 +347,8 @@ func (w *Worker) AllocFor(stream uint8, size int) (WorkerHandle, []byte, error) 
 		}
 		data, base = entry.data, entry.bias
 	}
-	off := int(b.meta) + i*8
+	// Even 15 full classes have under 128 MiB of ordinary metadata.
+	off := int(b.meta + uint32(i)*8)
 	slot := w.meta[off : off+8]
 	b.lanes[0] = binary.LittleEndian.Uint64(slot)
 	binary.LittleEndian.PutUint64(slot, head&^workerSizeMask|workerLive|uint64(size))
@@ -447,7 +457,7 @@ func (w *Worker) Free(h WorkerHandle) error {
 	if i >= b.limit {
 		return ErrDoubleFree
 	}
-	off := int(b.meta) + int(i)*8
+	off := int(b.meta + i*8)
 	slot := w.meta[off : off+8]
 	word := binary.LittleEndian.Uint64(slot)
 	if !workerMatches(word, h) {
@@ -525,6 +535,39 @@ func (w *Worker) Reissue(h WorkerHandle) (WorkerHandle, []byte, error) {
 	if w == nil || w.shift == 0 {
 		return 0, nil, ErrClosed
 	}
+	// Dedicated workers have no block bias or metadata displacement.
+	// Validate the prefix first so the class bits give the exact stride.
+	if w.singlePrefix != workerMixedPrefix {
+		i := uint32(h) & (workerSlots - 1)
+		if uint32(h)-w.singlePrefix >= uint32(len(w.meta)/8) {
+			return 0, nil, ErrStaleHandle
+		}
+		off := int(i) * 8
+		slot := w.meta[off : off+8]
+		word := binary.LittleEndian.Uint64(slot)
+		if !workerMatches(word, h) {
+			return 0, nil, ErrStaleHandle
+		}
+		if PoisonEnabled {
+			w.poison(h, &w.classes[uint64(h)>>20&15], uint32(word)&^workerLive)
+		}
+		// Both words carry the same validated generation. Advancing
+		// them in parallel preserves the route and skips zero on wrap.
+		step := uint64(1) << 32
+		if h>>32 == 0xffffffff {
+			step += 1 << 32
+		}
+		binary.LittleEndian.PutUint64(slot, word+step)
+		w.allocs++
+		w.frees++
+		start := int(i) << (6 + (uint32(h) >> 20 & 15))
+		end := start + int(word&workerSizeMask)
+		return h + WorkerHandle(step), w.payload[start:end:end], nil
+	}
+	return w.reissueGeneral(h)
+}
+
+func (w *Worker) reissueGeneral(h WorkerHandle) (WorkerHandle, []byte, error) {
 	b := &w.classes[uint64(h)>>20&15]
 	i := uint32(h) - b.prefix
 	if i >= b.limit {

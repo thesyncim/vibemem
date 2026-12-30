@@ -64,11 +64,15 @@ func TestWorkerHandlePrefixAndFreeLinks(t *testing.T) {
 // Check the worst case per block. Comparing a single benchmark's peak
 // would miss growth for sparse configurations or partially filled blocks.
 func TestWorkerMemoryBudget(t *testing.T) {
-	if bits.UintSize != 64 {
-		t.Skip("64-bit directory")
+	limit := uintptr(3432)
+	if bits.UintSize == 32 {
+		limit = 2236
 	}
-	if w, q := reflect.TypeFor[Worker]().Size(), reflect.TypeFor[ReturnQueue]().Size(); w > 3488 || q > 2176 {
-		t.Fatalf("control storage exceeds v0.3.5: worker %d, queue %d", w, q)
+	if w, q := reflect.TypeFor[Worker]().Size(), reflect.TypeFor[ReturnQueue]().Size(); w > limit || q > 2176 {
+		t.Fatalf("control storage exceeds v0.4.1: worker %d, queue %d", w, q)
+	}
+	if bits.UintSize != 64 {
+		return
 	}
 	for _, n := range []uint32{1, 2, 7, 31, 32, 63, 64, 127, 128, 129, 257, 4096, workerSlots} {
 		var cfg WorkerConfig
@@ -125,5 +129,86 @@ func TestReturnQueueOwnerRange(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestWorkerSingleClassCompletion(t *testing.T) {
+	for class, width := range sizeClassTable {
+		for _, id := range []uint8{0, 127, 128, 255} {
+			var c WorkerConfig
+			c.ID = id
+			c.Slots[class] = 3
+			p, m, err := c.Layout()
+			if err != nil {
+				t.Fatal(err)
+			}
+			storage := make([]byte, p+m+1)
+			var w Worker
+			if err := w.InitRegion(c, storage[1:]); err != nil {
+				t.Fatal(err)
+			}
+			var current [3]WorkerHandle
+			for i := range current {
+				size := width - i
+				h, b, err := w.Alloc(size)
+				if err != nil {
+					t.Fatal(err)
+				}
+				old := w.Stats()
+				for _, bad := range []WorkerHandle{h + 1<<24, h ^ (1 << 20), h + 3, h + 1<<32, h & 0xffffffff} {
+					if _, _, err := w.Reissue(bad); err != ErrStaleHandle || w.Stats() != old {
+						t.Fatalf("class %d owner %d accepted %x", class, id, bad)
+					}
+				}
+				next, view, err := w.Reissue(h)
+				if err != nil || next != h+1<<32 || len(view) != size || cap(view) != size || &b[0] != &view[0] {
+					t.Fatalf("class %d owner %d slot %d: %v", class, id, i, err)
+				}
+				if err := w.Free(h); err != ErrDoubleFree {
+					t.Fatal(err)
+				}
+				current[i] = next
+			}
+			for _, next := range current {
+				if err := w.Free(next); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestWorkerAccountingWrap(t *testing.T) {
+	var w Worker
+	if err := w.Init(workerConfig(64, 2)); err != nil {
+		t.Fatal(err)
+	}
+	w.allocs = ^uint64(0) - 1
+	w.frees = w.allocs
+	h, _, err := w.Alloc(37)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _, err = w.Reissue(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := w.Stats(); s.LiveObjects != 1 || s.LiveBytes != 37 || s.Allocs != 0 || s.Frees != ^uint64(0) {
+		t.Fatal(s)
+	}
+	if w.Close() != ErrLeakDetected {
+		t.Fatal("live slot lost at counter wrap")
+	}
+	if err := w.Free(h); err != nil {
+		t.Fatal(err)
+	}
+	if s := w.Stats(); s.LiveObjects != 0 || s.Frees != 0 {
+		t.Fatal(s)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
