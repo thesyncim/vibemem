@@ -3,6 +3,8 @@ package spill
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"sync"
 	"testing"
 
 	"github.com/thesyncim/vibemem/memlife"
@@ -127,5 +129,75 @@ func TestCoalescedWritesReduceSyscallsAndZeroLeak(t *testing.T) {
 	}
 	if got := binary.LittleEndian.Uint64(arr.Get(n - 9)[16:24]); got != 888 {
 		t.Fatalf("buffered tail record after Set = %d, want 888", got)
+	}
+}
+
+func TestConcurrentGetFlushesOnceAndPropagatesError(t *testing.T) {
+	f := newTestFile(t)
+	log := NewLog(f)
+	arr := NewArray(f, 8)
+	defer func() {
+		log.Reset(nil)
+		arr.Reset(nil, 8)
+	}()
+
+	payload := []byte("01234567")
+	ref, err := log.Append(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := arr.Append(payload); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if got := log.Get(ref); !bytes.Equal(got, payload) {
+				t.Errorf("log.Get = %q, want %q", got, payload)
+			}
+			if got := arr.Get(0); !bytes.Equal(got, payload) {
+				t.Errorf("arr.Get = %q, want %q", got, payload)
+			}
+		}()
+	}
+	wg.Wait()
+
+	wantErr := errors.New("flush boom")
+	if _, err := log.Append(payload); err != nil {
+		t.Fatal(err)
+	}
+	writeHook = func(*fileHandle, []byte, int64) (int, error) { return 0, wantErr }
+	defer func() { writeHook = nil }()
+
+	assertPanicsWith := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			r := recover()
+			err, ok := r.(error)
+			if !ok || !errors.Is(err, wantErr) {
+				t.Fatalf("%s panic = %v, want %v", name, r, wantErr)
+			}
+		}()
+		fn()
+	}
+	assertPanicsWith("Log.Get", func() { _ = log.Get(ref) })
+	if !errors.Is(f.Err(), wantErr) {
+		t.Fatalf("f.Err() = %v, want %v", f.Err(), wantErr)
+	}
+
+	writeHook = nil
+	f2 := newTestFile(t)
+	arr2 := NewArray(f2, 8)
+	defer arr2.Reset(nil, 8)
+	if _, err := arr2.Append(payload); err != nil {
+		t.Fatal(err)
+	}
+	writeHook = func(*fileHandle, []byte, int64) (int, error) { return 0, wantErr }
+	assertPanicsWith("Array.Get", func() { _ = arr2.Get(0) })
+	if !errors.Is(f2.Err(), wantErr) {
+		t.Fatalf("f2.Err() = %v, want %v", f2.Err(), wantErr)
 	}
 }

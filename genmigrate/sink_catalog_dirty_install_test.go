@@ -81,6 +81,13 @@ func TestChainedSinkStreamsAndCoalescesUnreachable(t *testing.T) {
 	}
 }
 
+func TestChainedSinkNilAllocatePage(t *testing.T) {
+	var s *ChainedSink
+	if _, err := s.AllocatePage(testKindExRun, testPageSize, 0); !errors.Is(err, ErrBatchState) {
+		t.Fatalf("nil AllocatePage = %v, want ErrBatchState", err)
+	}
+}
+
 func TestStageCatalogContiguousAndRejectedNonContiguous(t *testing.T) {
 	cfg := testConfig()
 	payload := bytes.Repeat([]byte("cat"), 50)

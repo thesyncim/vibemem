@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"testing"
 )
@@ -228,6 +229,38 @@ func TestOpenRunPageRejectsCorruptionAndStoreMismatch(t *testing.T) {
 	corrupt[45] ^= 0x01
 	if _, err := OpenRunPage(codec, corrupt, ref, storeID, 5); !errors.Is(err, ErrCorruptRun) {
 		t.Fatalf("expected ErrCorruptRun on checksum mismatch, got %v", err)
+	}
+}
+
+func TestRejectOversizedMaxKeyAndKey(t *testing.T) {
+	storeID := [16]byte{1}
+	tooBigCodec := DefaultCodec()
+	tooBigCodec.MaxKeyBytes = math.MaxUint16 + 1
+	sink := newMemSink(storeID, 1, 128<<10)
+	if _, err := NewRunBuilder(tooBigCodec, sink, 512, 2, tooBigCodec.MaxKeyBytes); !errors.Is(err, ErrInvalidWrite) {
+		t.Fatalf("NewRunBuilder MaxKeyBytes>MaxUint16: got %v, want ErrInvalidWrite", err)
+	}
+	if _, err := EncodeRunPage(tooBigCodec, make([]byte, 512), storeID, 1, 1, 1, 0, true, []Record{{IndexID: 1, Key: []byte("a"), Mask: 1}}); !errors.Is(err, ErrInvalidWrite) {
+		t.Fatalf("EncodeRunPage MaxKeyBytes>MaxUint16: got %v, want ErrInvalidWrite", err)
+	}
+	ref := PageRef{Offset: 0, LogicalID: 1, Generation: 1, Length: 512, Kind: tooBigCodec.PageKind}
+	if _, err := OpenRunPage(tooBigCodec, make([]byte, 512), ref, storeID, 1); !errors.Is(err, ErrCorruptRun) {
+		t.Fatalf("OpenRunPage MaxKeyBytes>MaxUint16: got %v, want ErrCorruptRun", err)
+	}
+
+	maxCodec := DefaultCodec()
+	maxCodec.MaxKeyBytes = math.MaxUint16
+	maxCodec.ValidateKey = func([]byte) bool { return true }
+	oversizedKey := bytes.Repeat([]byte{'k'}, math.MaxUint16+1)
+	if _, err := EncodeRunPage(maxCodec, make([]byte, 128<<10), storeID, 1, 1, 1, 0, true, []Record{{IndexID: 1, Key: oversizedKey, Mask: 1}}); !errors.Is(err, ErrInvalidWrite) {
+		t.Fatalf("EncodeRunPage len(Key)>MaxUint16: got %v, want ErrInvalidWrite", err)
+	}
+	rb, err := NewRunBuilder(maxCodec, sink, 128<<10, 2, 128<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rb.Add(1, oversizedKey, 0, 1); !errors.Is(err, ErrInvalidWrite) {
+		t.Fatalf("RunBuilder.Add len(Key)>MaxUint16: got %v, want ErrInvalidWrite", err)
 	}
 }
 

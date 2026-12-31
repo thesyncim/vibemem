@@ -2,6 +2,7 @@ package extsort
 
 import (
 	"fmt"
+	"math"
 	"slices"
 )
 
@@ -144,7 +145,7 @@ func NewRunBuilder(
 // Add appends one record to the current ingestion window, flushing the window
 // first if the record count or key-arena budget is full.
 func (b *RunBuilder) Add(indexID uint32, key []byte, tileID uint32, mask uint64) error {
-	if b == nil || mask == 0 || len(key) == 0 || len(key) > b.codec.MaxKeyBytes ||
+	if b == nil || mask == 0 || len(key) == 0 || len(key) > b.codec.MaxKeyBytes || len(key) > math.MaxUint16 ||
 		!b.codec.ValidateKey(key) ||
 		runHeaderBytes+runRecordBytes+len(key) > int(b.pageBytes)-b.codec.HeaderSize-b.codec.TrailerSize {
 		return fmt.Errorf("%w: run record", ErrInvalidWrite)

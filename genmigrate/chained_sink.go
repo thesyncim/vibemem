@@ -101,8 +101,11 @@ func (p *chainedPage) Stage() error {
 // AllocatePage reserves the next sequential page in the current staging extent,
 // growing to a new extent when necessary.
 func (s *ChainedSink) AllocatePage(kind PageKind, length uint32, logicalID uint64) (BuildPage, error) {
+	if s == nil {
+		return nil, ErrBatchState
+	}
 	q := s.cfg.quantum()
-	if s == nil || length == 0 || int(length) > len(s.scratch)-s.scratchUsed || length%q != 0 {
+	if length == 0 || int(length) > len(s.scratch)-s.scratchUsed || length%q != 0 {
 		return nil, ErrBatchState
 	}
 	if err := s.EnsureContiguousBuildBytes(uint64(length)); err != nil {

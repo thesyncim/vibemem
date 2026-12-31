@@ -139,10 +139,13 @@ func (p *BytePool) Put(bp *[]byte) {
 	if bp == nil {
 		return
 	}
-	if p.maxCap > 0 && cap(*bp) > p.maxCap {
+	maxCap := p.maxCap
+	if maxCap <= 0 {
+		maxCap = -1
+	} else if cap(*bp) > maxCap {
 		*bp = nil
 		return
 	}
-	*bp = ReuseBytes(*bp, p.maxCap)
+	*bp = ReuseBytes(*bp, maxCap)
 	p.raw.Put(bp)
 }
