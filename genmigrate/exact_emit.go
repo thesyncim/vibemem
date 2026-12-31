@@ -275,9 +275,17 @@ func (s *exactLeafStream) emitGiantStripe() error {
 	if !s.spec.ValidateKey(key) {
 		return ErrExactIndexCorrupt
 	}
-	term := ExactLeafTerm{Key: key, Postings: s.termPostings}
-	if err := s.spec.CutGiant(s.indexID, term, s.spec.Budget, s.spec.Emit); err != nil {
-		return err
+	for start := 0; start < len(s.termPostings); {
+		stripe := s.spec.StripeOf(s.termPostings[start].TileID)
+		end := start + 1
+		for end < len(s.termPostings) && s.spec.StripeOf(s.termPostings[end].TileID) == stripe {
+			end++
+		}
+		term := ExactLeafTerm{Key: key, Postings: s.termPostings[start:end:end]}
+		if err := s.spec.CutGiant(s.indexID, term, s.spec.Budget, s.spec.Emit); err != nil {
+			return err
+		}
+		start = end
 	}
 	s.termPostings = s.termPostings[:0]
 	return nil

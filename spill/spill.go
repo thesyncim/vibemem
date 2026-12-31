@@ -27,6 +27,7 @@ import (
 	"math/bits"
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibemem/memlife"
@@ -307,6 +308,7 @@ const MaxRecordBytes = math.MaxUint32
 
 // Log is append-only bytes in a File.
 type Log struct {
+	mu         sync.Mutex
 	file       *File
 	regions    []logRegion
 	bytes      uint64
@@ -328,15 +330,20 @@ func NewLog(f *File) *Log { return &Log{file: f} }
 // Its old regions remain owned by their original File until Close.
 // Any buffered bytes are discarded and the write buffer is returned to the pool.
 func (l *Log) Reset(f *File) {
+	l.mu.Lock()
 	if l.wbuf != nil {
 		spillWritePool.Put(l.wbuf)
 		l.wbuf = nil
 	}
-	*l = Log{file: f, regions: resetRegions(l.regions)}
+	l.file = f
+	l.regions = resetRegions(l.regions)
+	l.bytes = 0
+	l.wbufRegion = 0
+	l.wbufOff = 0
+	l.mu.Unlock()
 }
 
-// Flush writes any buffered bytes to the underlying File in a single transfer.
-func (l *Log) Flush() error {
+func (l *Log) flushLocked() error {
 	if l.wbuf == nil || len(*l.wbuf) == 0 {
 		return l.file.Err()
 	}
@@ -349,6 +356,13 @@ func (l *Log) Flush() error {
 	}
 	*l.wbuf = (*l.wbuf)[:0]
 	return nil
+}
+
+// Flush writes any buffered bytes to the underlying File in a single transfer.
+func (l *Log) Flush() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.flushLocked()
 }
 
 // Bytes reports the record bytes appended so far.
@@ -422,13 +436,20 @@ func (l *Log) Append(b []byte) (Ref, error) {
 }
 
 // Get returns the bytes of ref. The slice is read-only and stays valid
-// until the File closes.
+// until the File closes. If flushing buffered writes fails, Get panics with
+// the flush error (and poisons the File when open).
 func (l *Log) Get(ref Ref) []byte {
 	if ref.Len == 0 {
 		return nil
 	}
+	l.mu.Lock()
+	var err error
 	if l.wbuf != nil && len(*l.wbuf) > 0 {
-		_ = l.Flush()
+		err = l.flushLocked()
+	}
+	l.mu.Unlock()
+	if err != nil {
+		panic(err)
 	}
 	l.file.touch(max(uint64(ref.Len), pageBytes))
 	mem := l.regions[ref.Region].mem
@@ -437,6 +458,7 @@ func (l *Log) Get(ref Ref) []byte {
 
 // Array is fixed-width records in a File.
 type Array struct {
+	mu         sync.Mutex
 	file       *File
 	width      uint64
 	regions    []arrayRegion
@@ -466,15 +488,21 @@ func (a *Array) Reset(f *File, width int) {
 	if width <= 0 || width > align {
 		panic("spill: array record width out of range")
 	}
+	a.mu.Lock()
 	if a.wbuf != nil {
 		spillWritePool.Put(a.wbuf)
 		a.wbuf = nil
 	}
-	*a = Array{file: f, width: uint64(width), regions: resetRegions(a.regions)}
+	a.file = f
+	a.width = uint64(width)
+	a.regions = resetRegions(a.regions)
+	a.len = 0
+	a.wbufRegion = 0
+	a.wbufOff = 0
+	a.mu.Unlock()
 }
 
-// Flush writes any buffered records to the underlying File in a single transfer.
-func (a *Array) Flush() error {
+func (a *Array) flushLocked() error {
 	if a.wbuf == nil || len(*a.wbuf) == 0 {
 		return a.file.Err()
 	}
@@ -487,6 +515,13 @@ func (a *Array) Flush() error {
 	}
 	*a.wbuf = (*a.wbuf)[:0]
 	return nil
+}
+
+// Flush writes any buffered records to the underlying File in a single transfer.
+func (a *Array) Flush() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.flushLocked()
 }
 
 // Len reports the record count.
@@ -568,13 +603,20 @@ func (a *Array) Append(rec []byte) (uint64, error) {
 }
 
 // Get returns record i. The slice is read-only and changes if Set rewrites
-// the record.
+// the record. If flushing buffered writes fails, Get panics with the flush
+// error (and poisons the File when open).
 func (a *Array) Get(i uint64) []byte {
 	if i >= a.len {
 		panic("spill: array index out of range")
 	}
+	a.mu.Lock()
+	var err error
 	if a.wbuf != nil && len(*a.wbuf) > 0 {
-		_ = a.Flush()
+		err = a.flushLocked()
+	}
+	a.mu.Unlock()
+	if err != nil {
+		panic(err)
 	}
 	region, at := a.locate(i)
 	a.file.touch(max(a.width, pageBytes))

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"math"
 )
 
 const (
@@ -128,6 +129,9 @@ func (c PageCodec) normalized() (PageCodec, error) {
 	}
 	if c.MaxKeyBytes <= 0 {
 		c.MaxKeyBytes = DefaultMaxKeyBytes
+	}
+	if c.MaxKeyBytes > math.MaxUint16 {
+		return PageCodec{}, fmt.Errorf("%w: max key bytes", ErrInvalidWrite)
 	}
 	if c.ValidPageSize == nil {
 		c.ValidPageSize = validPowerOfTwoPageSize
@@ -245,7 +249,7 @@ func EncodeRunPage(
 	var previous Record
 	for i := range records {
 		rec := records[i]
-		if rec.Mask == 0 || len(rec.Key) == 0 || len(rec.Key) > codec.MaxKeyBytes || !codec.ValidateKey(rec.Key) ||
+		if rec.Mask == 0 || len(rec.Key) == 0 || len(rec.Key) > codec.MaxKeyBytes || len(rec.Key) > math.MaxUint16 || !codec.ValidateKey(rec.Key) ||
 			i != 0 && CompareRecord(previous, rec) >= 0 {
 			return nil, fmt.Errorf("%w: run record order", ErrInvalidWrite)
 		}

@@ -143,3 +143,64 @@ func TestStreamExactLeavesNormalAndGiant(t *testing.T) {
 		t.Fatalf("dead mask bit: got %v, want ErrExactIndexCorrupt", err)
 	}
 }
+
+func TestStreamExactLeavesGiantMultiStripeTransitionClipsCap(t *testing.T) {
+	cfg := testExactRunConfig()
+	sink := newMemBuildSink(testStoreID, 4, 64<<10, 100, int(testPageSize))
+
+	builder, err := NewExactRunBuilder(cfg, sink, testPageSize, 64, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Three stripes: 0 (tiles 0,1), 1 (tiles 4,5), 2 (tile 8).
+	// IsGiant triggers only on the 5th posting (stripe 2).
+	for _, tile := range []uint32{0, 1, 4, 5, 8} {
+		if err := builder.Add(1, []byte("g"), tile, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	region, err := builder.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var gotStripes [][]uint32
+	spec := ExactLeafSpec{
+		HeaderBytes:       16,
+		DescriptorBytes:   8,
+		StripeTiles:       4,
+		Budget:            256,
+		ValidateKey:       cfg.ValidateKey,
+		IsRunCut:          func([]byte) bool { return false },
+		EstimateTermBytes: func(keyLen, postings int) int { return keyLen + postings*20 },
+		EstimateLeafBytes: func(termCount, termBytes int) int { return 16 + termCount*8 + termBytes },
+		IsGiant:           func(termBytes, _ int) bool { return termBytes >= 1+5*20 },
+		StripeOf:          func(tileID uint32) uint32 { return tileID / 4 },
+		CutGiant: func(indexID uint32, term ExactLeafTerm, _ int, emit ExactLeafEmitter) error {
+			if cap(term.Postings) != len(term.Postings) {
+				t.Fatalf("stripe postings cap=%d len=%d, want clipped cap==len", cap(term.Postings), len(term.Postings))
+			}
+			var tiles []uint32
+			stripe := term.Postings[0].TileID / 4
+			for _, p := range term.Postings {
+				if p.TileID/4 != stripe {
+					t.Fatalf("mixed stripes in CutGiant call: got tile %d in stripe %d", p.TileID, stripe)
+				}
+				tiles = append(tiles, p.TileID)
+			}
+			gotStripes = append(gotStripes, tiles)
+			// Appending into the clipped slice must not clobber subsequent stripes or prefix.
+			_ = append(term.Postings, ExactLeafPosting{TileID: 999})
+			return emit(indexID, []ExactLeafTerm{term}, true)
+		},
+		Live: func(uint32) (uint64, bool) { return 0xff, true },
+		Emit: func(uint32, []ExactLeafTerm, bool) error { return nil },
+	}
+	if err := StreamExactLeaves(cfg, sink.read, region, testStoreID, 4, spec); err != nil {
+		t.Fatal(err)
+	}
+	want := [][]uint32{{0, 1}, {4, 5}, {8}}
+	if fmt.Sprint(gotStripes) != fmt.Sprint(want) {
+		t.Fatalf("stripes = %v, want %v", gotStripes, want)
+	}
+}
