@@ -213,26 +213,42 @@ func (c *Cache) load(key Key, pin, prefetch bool) (Lease, error) {
 	}
 }
 
+var errPrefetchOrder = fmt.Errorf("%w: prefetch keys are not physically ordered", ErrInvalidRef)
+
 // Prefetch enqueues physically ordered, non-overlapping keys without blocking
 // on I/O. Invalid order queues nothing. Queue exhaustion drops the remaining
 // keys and increments Stats.PrefetchDropped.
 func (c *Cache) Prefetch(keys []Key) (int, error) {
+	return Prefetch(c, keys, identityKey)
+}
+
+// Prefetch enqueues a batch of caller-owned references with the same ordering
+// and queue limits as Cache.Prefetch. It validates the entire batch before
+// enqueueing. Each call to key must return the same Key for the same input,
+// without blocking or calling the cache. It can run twice, including under
+// the cache lock. The caller must keep refs immutable until Prefetch returns.
+// Workers receive only Key values.
+func Prefetch[T any](c *Cache, refs []T, key func(T) Key) (int, error) {
+	if c == nil {
+		return 0, ErrClosed
+	}
 	var previousEnd uint64
-	for i, key := range keys {
-		if err := c.validateKey(key); err != nil {
+	for i, ref := range refs {
+		k := key(ref)
+		if err := c.validateKey(k); err != nil {
 			return 0, err
 		}
-		if i != 0 && key.Offset < previousEnd {
-			return 0, fmt.Errorf("%w: prefetch keys are not physically ordered", ErrInvalidRef)
+		if i != 0 && k.Offset < previousEnd {
+			return 0, errPrefetchOrder
 		}
-		previousEnd = key.Offset + uint64(key.Length)
+		previousEnd = k.Offset + uint64(k.Length)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closing.Load() || c.closed {
 		return 0, ErrClosed
 	}
-	if len(keys) != 0 && c.prefetch == nil {
+	if len(refs) != 0 && c.prefetch == nil {
 		c.initPrefetch()
 		c.workers.Add(c.options.ReadConcurrency)
 		for range c.options.ReadConcurrency {
@@ -240,9 +256,9 @@ func (c *Cache) Prefetch(keys []Key) (int, error) {
 		}
 	}
 	queued := 0
-	for _, key := range keys {
-		if c.prefetch.Len() >= c.options.PrefetchQueue || !c.prefetch.TryPush(key) {
-			c.prefetchDropped += uint64(len(keys) - queued)
+	for _, ref := range refs {
+		if c.prefetch.Len() >= c.options.PrefetchQueue || !c.prefetch.TryPush(key(ref)) {
+			c.prefetchDropped += uint64(len(refs) - queued)
 			if queued > 0 {
 				c.signalPrefetchWake()
 			}

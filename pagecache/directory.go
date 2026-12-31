@@ -50,6 +50,8 @@ func (c *Cache) initDirectory(slots, span int) {
 	c.dirtyOpenZones = make([]uint64, (zones+63)/64)
 	c.evictionScratch = make([]uint32, span)
 	c.blocks.init(slots, span)
+	// Reserve allocator metadata for the same block as firstFrames.
+	c.blocks.ensureBlock(0)
 }
 
 func (c *Cache) growTableLocked() {
@@ -256,7 +258,7 @@ func (r *s3Ring) popRaw() (gen, idx uint32, ok bool) {
 func (c *Cache) s3PushLocked(r *s3Ring, isMain bool, gen, idx uint32) {
 	if len(r.buf) == 0 {
 		initCap := min(max(c.frameCount, 1), initialS3RingCap)
-		r.buf = make([]uint64, initCap)
+		r.buf = r.initial[:initCap:initCap]
 	} else if int(r.count) == len(r.buf) {
 		c.s3CompactRingLocked(r, isMain)
 		if int(r.count) == len(r.buf) {
@@ -280,13 +282,11 @@ func (c *Cache) s3PushLocked(r *s3Ring, isMain bool, gen, idx uint32) {
 }
 
 func (c *Cache) s3CompactRingLocked(r *s3Ring, isMain bool) {
-	n := int(r.count)
-	write := 0
-	for range n {
-		gen, idx, ok := r.popRaw()
-		if !ok {
-			break
-		}
+	// Walk exactly the original entries. A pop frees the tail slot even
+	// when the ring was full and wrapped, so reinsertion cannot overwrite
+	// an unread entry. Writing from physical index zero would lose entries.
+	for range r.count {
+		gen, idx, _ := r.popRaw()
 		frame := c.residentFrame(int(idx))
 		if frame == nil {
 			continue
@@ -295,16 +295,9 @@ func (c *Cache) s3CompactRingLocked(r *s3Ring, isMain bool) {
 		if (state == frameLoading || state == frameReady) &&
 			uint32(frame.epoch.Load()) == gen &&
 			(frame.flags.Load()&frameFlagInMain != 0) == isMain {
-			r.buf[write] = (uint64(gen) << 32) | uint64(idx)
-			write++
+			r.pushRaw(gen, idx)
 		}
 	}
-	r.head = 0
-	r.tail = uint32(write)
-	if write == len(r.buf) {
-		r.tail = 0
-	}
-	r.count = uint32(write)
 }
 
 func (c *Cache) reserveS3FIFOLocked(span int) (int, bool) {
@@ -436,16 +429,16 @@ func (c *Cache) s3GhostPushLocked(fp uint64, activeCap int) {
 	if len(s.ghostKeys) == 0 {
 		initCap := min(s.ghostCap, initialS3GhostCap)
 		gSize := s3TableSize(initCap)
-		s.ghostKeys = make([]uint64, initCap)
-		s.ghostLive = make([]uint8, initCap)
-		s.ghostTable = make([]uint32, gSize)
+		s.ghostKeys = s.initialKeys[:initCap:initCap]
+		s.ghostLive = s.initialLive[:initCap:initCap]
+		s.ghostTable = s.initialTable[:gSize:gSize]
 		s.ghostMask = uint64(gSize - 1)
 	}
 	h := s3MixHash(fp)
 	if s.ghostContainsLocked(fp, h) {
 		return
 	}
-	if s.ghostHead == 0 && len(s.ghostKeys) < s.ghostCap {
+	if s.ghostHead == 0 && s.ghostCount != 0 && len(s.ghostKeys) < s.ghostCap {
 		c.s3GhostGrowLocked()
 	}
 	if s.ghostTombs > len(s.ghostTable)/4 {

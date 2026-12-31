@@ -60,6 +60,8 @@ type Key struct {
 	Kind       uint16
 }
 
+func identityKey(key Key) Key { return key }
+
 // FrameHint caches the last observed frame index for a hot Key. A hint never
 // grants access by itself: AcquireHinted verifies epoch, ready state, and full
 // Key equality under the seqlock pin protocol.
@@ -249,27 +251,33 @@ const (
 )
 
 type s3Ring struct {
-	buf   []uint64 // packed (uint32(epoch)<<32) | uint32(frameIndex)
-	head  uint32
-	tail  uint32
-	count uint32
+	initial [initialS3RingCap]uint64
+	buf     []uint64 // packed (uint32(epoch)<<32) | uint32(frameIndex)
+	head    uint32
+	tail    uint32
+	count   uint32
 }
 
+// The first two queues and ghost directory belong to the cache. Larger
+// working sets grow only when the corresponding structure fills.
 type s3State struct {
-	small       s3Ring
-	main        s3Ring
-	ghostKeys   []uint64
-	ghostLive   []uint8
-	ghostTable  []uint32
-	ghostMask   uint64
-	ghostHead   int
-	ghostCount  int
-	ghostTombs  int
-	ghostCap    int
-	promotions  uint64
-	ghostHits   uint64
-	smallEvicts uint64
-	mainEvicts  uint64
+	initialKeys  [initialS3GhostCap]uint64
+	initialLive  [initialS3GhostCap]uint8
+	initialTable [2 * initialS3GhostCap]uint32
+	small        s3Ring
+	main         s3Ring
+	ghostKeys    []uint64
+	ghostLive    []uint8
+	ghostTable   []uint32
+	ghostMask    uint64
+	ghostHead    int
+	ghostCount   int
+	ghostTombs   int
+	ghostCap     int
+	promotions   uint64
+	ghostHits    uint64
+	smallEvicts  uint64
+	mainEvicts   uint64
 }
 
 // frameControl holds pointer-free metadata for one allocation quantum slot.

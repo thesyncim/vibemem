@@ -153,6 +153,13 @@ Measured in an external CGO test harness (`GOEXPERIMENT=simd`, `-count=1`) linki
 | `pagecache.BenchmarkCacheV031Paths/reservation_bytes` (`-cpu=1`) | **4.160 ns/op** | 0 B/op | 0 allocs/op |
 | `pagecache.BenchmarkCacheV031Paths/acquire_release_hit` (`-cpu=1`) | **80.36 ns/op** | 0 B/op | 0 allocs/op |
 
+On an Apple M4 Max with Go 1.27.0, eight single-CPU samples of
+`BenchmarkFirstGhost` and `BenchmarkDemandMiss` each measured **0 B/op and
+0 allocs/op**. These benchmarks cover the first ghost insertion and repeated
+4 KiB demand misses after metadata growth. Each cache reserves 3,200 bytes
+inline for its initial queues and ghost directory. Construction, larger
+working sets, and worker startup have separate allocation costs.
+
 ### GC Impact
 
 On Unix each extent stores its slot table in the same anonymous mapping as its payload. The first descriptor per bin fits inside the allocator. Reusing established bins with `AllocWithShard` avoids Go heap allocation on the normal path. Allocator construction, directory growth, the large-allocation map, automatic shard selection after pool eviction, diagnostics and non-Unix fallback can allocate. Use [LocalSlab](docs/api.md#localslab) for fixed-capacity single-owner workers.

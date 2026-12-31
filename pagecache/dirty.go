@@ -320,12 +320,22 @@ func (c *Cache) MarkDurable(generation uint64) {
 // root publication. Pinned or write-pinned frames are doomed and reclaimed
 // immediately once their last pin drops.
 func (c *Cache) MarkUnreachable(keys []Key) {
-	if c == nil || len(keys) == 0 {
+	MarkUnreachable(c, keys, identityKey)
+}
+
+// MarkUnreachable applies Cache.MarkUnreachable directly to a caller's
+// references. The caller owns refs and must keep them immutable until return.
+// Conversion runs under the cache lock and must be a pure, nonblocking
+// function that does not call the cache. No references are retained.
+func MarkUnreachable[T any](c *Cache, refs []T, keyFor func(T) Key) {
+	if c == nil || len(refs) == 0 {
 		return
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	released := false
-	for _, key := range keys {
+	for _, ref := range refs {
+		key := keyFor(ref)
 		if err := c.validateKey(key); err != nil {
 			continue
 		}
@@ -365,7 +375,6 @@ func (c *Cache) MarkUnreachable(keys []Key) {
 	if released {
 		c.cond.Broadcast()
 	}
-	c.mu.Unlock()
 }
 
 // DiscardDirty removes unreachable pages belonging to an aborted generation.
