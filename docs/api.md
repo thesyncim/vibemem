@@ -337,6 +337,9 @@ Zero CGO, zero `"unsafe"`. Backed by `arenapool`, `memlife.NewPool`, and a bound
 - `type Options struct` — `PageSize`, `MaxPageSize`, `ResidentBytes`, `DataStart`, `PrefetchQueue`, `ReadConcurrency`, `ReadQueueDepth`, `AsyncReader`, `RequireAsyncReader`, `SingleQuantumKind`, `ValidateKey`, `ValidateLoaded`, `Validate`, `PayloadOffset`, `TrailerSize`, `ArenaPool`.
 - `type Stats struct` — capacity, residency, pin, hit/miss/coalesce, prefetch, `AsyncReadBatches`, `LargestReadBatch`, eviction, cross-class, and S3-FIFO counters.
 - `type DirtyPlacement struct` — `FreeZones`, `UnfencedExtents`, `UnfencedValuePages`.
+- `func Prefetch[T any](c *Cache, refs []T, key func(T) Key) (int, error)` validates the complete input before queueing any keys. The queue retains only copied keys. Conversion can run twice per reference.
+- `func MarkUnreachable[T any](c *Cache, refs []T, key func(T) Key)` retires exact page versions. Pinned pages remain readable until the final lease release.
+- Both functions borrow immutable references for the call. Supply a pure key conversion that never blocks, reenters the cache or changes the input. Conversion may execute under the cache lock.
 - `type Cache struct` — safe for concurrent use.
   - `func New(reader io.ReaderAt, opts Options) (*Cache, error)`
   - `(*Cache).Acquire(key Key) (Lease, error)` / `AcquireHinted(key Key, hint *FrameHint) (Lease, error)` / `ReadInto(key Key, dst []byte) (int, error)`

@@ -65,3 +65,26 @@ func ExampleCache_Invalidate() {
 	// 4096 false
 	// true
 }
+
+func ExampleMarkUnreachable() {
+	const size = 4096
+	c, err := pagecache.New(bytes.NewReader(make([]byte, size)), pagecache.Options{ResidentBytes: size})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer c.Close()
+	key := func(page int) pagecache.Key {
+		return pagecache.Key{Offset: uint64(page) * size, Generation: 1, LogicalID: uint64(page + 1), Length: size}
+	}
+	lease, err := c.Acquire(key(0))
+	if err != nil {
+		log.Fatal(err)
+	}
+	pagecache.MarkUnreachable(c, []int{0}, key)
+	fmt.Println(c.Stats().ReadyFrames)
+	lease.Release()
+	fmt.Println(c.Stats().ReadyFrames)
+	// Output:
+	// 1
+	// 0
+}
