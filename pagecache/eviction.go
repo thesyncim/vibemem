@@ -38,6 +38,7 @@ func (c *Cache) tryGrowActiveBudgetLocked(span int, force bool) bool {
 type windowScore struct {
 	empty      int
 	referenced int
+	freq       int
 	hits       uint64
 }
 
@@ -97,29 +98,46 @@ func (c *Cache) findWindowLocked(span int, class blockClass, matchingClassOnly b
 			firstOffset = c.hand - zoneStart
 		}
 		startCount := lastStart - zoneStart + 1
-		for scannedStart := range startCount {
+		for scannedStart := 0; scannedStart < startCount; {
 			offset := firstOffset + scannedStart
 			if offset >= startCount {
 				offset -= startCount
 			}
 			start := zoneStart + offset
-			score, ok := c.scoreWindowLocked(start, span)
+			score, nextStart, ok := c.scoreWindowLocked(start, span)
 			if !ok {
+				skip := nextStart - start
+				if maxSkip := startCount - offset; skip > maxSkip {
+					skip = maxSkip
+				}
+				scannedStart += skip
 				continue
 			}
 			if !found || score.empty > best.empty ||
 				score.empty == best.empty && score.referenced < best.referenced ||
-				score.empty == best.empty && score.referenced == best.referenced && score.hits < best.hits {
+				score.empty == best.empty && score.referenced == best.referenced && score.freq < best.freq ||
+				score.empty == best.empty && score.referenced == best.referenced && score.freq == best.freq && score.hits < best.hits {
 				bestStart = start
 				best = score
 				found = true
+				if score.empty == span || (score.referenced == 0 && score.hits <= 1) {
+					return bestStart, true
+				}
 			}
+			scannedStart++
+		}
+		if found && best.freq == 0 && best.hits == 0 {
+			return bestStart, true
 		}
 	}
 	return bestStart, found
 }
 
-func (c *Cache) scoreWindowLocked(start, span int) (windowScore, bool) {
+// scoreWindowLocked scores [start, start+span) using lock-free pre-checks
+// under c.mu. Callers must re-validate the winning window under each frame's
+// lock before evicting (see prepareEvictWindowLocked). When ok is false,
+// nextStart is the earliest window start > start that can avoid the blocker.
+func (c *Cache) scoreWindowLocked(start, span int) (windowScore, int, bool) {
 	end := start + span
 	score := windowScore{}
 	for index := start; index < end; {
@@ -134,35 +152,38 @@ func (c *Cache) scoreWindowLocked(start, span int) (windowScore, bool) {
 			score.empty++
 			index++
 		case frameReady:
-			if frame.dirty != 0 || frame.flags.Load()&frameFlagWritePinned != 0 {
-				return windowScore{}, false
-			}
-			frame.lock.Lock()
-			if frame.state.Load() != frameReady || frame.dirty != 0 ||
-				c.framePinned(index, frame) || frame.flags.Load()&frameFlagWritePinned != 0 {
-				frame.lock.Unlock()
-				return windowScore{}, false
-			}
 			extentSpan := int(frame.reservationSpan)
+			flags := frame.flags.Load()
+			if frame.dirty != 0 || flags&frameFlagWritePinned != 0 || c.framePinned(index, frame) {
+				return windowScore{}, index + max(extentSpan, 1), false
+			}
+			if extentSpan <= 0 {
+				return windowScore{}, index + 1, false
+			}
 			if extentSpan > end-index {
-				frame.lock.Unlock()
-				return windowScore{}, false
+				if extentSpan > span {
+					return windowScore{}, index + extentSpan, false
+				}
+				return windowScore{}, index, false
+			}
+			if freq := int((flags & frameFlagS3FreqMask) >> frameFlagS3FreqShift); freq != 0 {
+				score.freq += freq
 			}
 			if frame.referenced.Load() {
 				score.referenced++
 			}
-			if ^uint64(0)-score.hits < uint64(frame.hits.Load()) {
+			hits := uint64(frame.hits.Load())
+			if ^uint64(0)-score.hits < hits {
 				score.hits = ^uint64(0)
 			} else {
-				score.hits += uint64(frame.hits.Load())
+				score.hits += hits
 			}
-			frame.lock.Unlock()
 			index += extentSpan
 		default:
-			return windowScore{}, false
+			return windowScore{}, index + max(int(frame.reservationSpan), 1), false
 		}
 	}
-	return score, true
+	return score, 0, true
 }
 
 func (c *Cache) evictWindowLocked(start, span int) bool {
@@ -209,7 +230,7 @@ func (c *Cache) prepareEvictWindowLocked(start, span int) (int, bool) {
 		extentSpan := int(frame.reservationSpan)
 		if frame.state.Load() != frameReady || frame.dirty != 0 ||
 			c.framePinned(index, frame) || frame.flags.Load()&frameFlagWritePinned != 0 ||
-			index < start || extentSpan > end-index {
+			index < start || extentSpan <= 0 || extentSpan > end-index {
 			for locked := count - 1; locked >= 0; locked-- {
 				c.frameAt(int(c.evictionScratch[locked])).lock.Unlock()
 			}

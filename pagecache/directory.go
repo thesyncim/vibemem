@@ -261,21 +261,23 @@ func (c *Cache) s3PushLocked(r *s3Ring, isMain bool, gen, idx uint32) {
 		r.buf = r.initial[:initCap:initCap]
 	} else if int(r.count) == len(r.buf) {
 		c.s3CompactRingLocked(r, isMain)
-		if int(r.count) == len(r.buf) {
-			if len(r.buf) >= c.frameCount {
+		if int(r.count) >= len(r.buf)*3/4 {
+			if int(r.count) == len(r.buf) && len(r.buf) >= c.frameCount {
 				return
 			}
-			newCap := min(len(r.buf)*2, c.frameCount)
-			grown := make([]uint64, newCap)
-			n := int(r.count)
-			for i := range n {
-				g, id, _ := r.popRaw()
-				grown[i] = (uint64(g) << 32) | uint64(id)
+			if len(r.buf) < c.frameCount {
+				newCap := min(len(r.buf)*2, c.frameCount)
+				grown := make([]uint64, newCap)
+				n := int(r.count)
+				for i := range n {
+					g, id, _ := r.popRaw()
+					grown[i] = (uint64(g) << 32) | uint64(id)
+				}
+				r.buf = grown
+				r.head = 0
+				r.tail = uint32(n)
+				r.count = uint32(n)
 			}
-			r.buf = grown
-			r.head = 0
-			r.tail = uint32(n)
-			r.count = uint32(n)
 		}
 	}
 	r.pushRaw(gen, idx)

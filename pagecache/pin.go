@@ -82,9 +82,13 @@ func (c *Cache) acquireDistributedPin(target uint32, hint *FrameHint) uint8 {
 
 func (c *Cache) slotPinCount(index int) uint32 {
 	target := uint32(index + 1)
+	slots := c.pinSlots[:]
+	if !c.pinContended.Load() {
+		slots = c.pinSlots[:localPinSlots]
+	}
 	var n uint32
-	for i := range c.pinSlots {
-		if c.pinSlots[i].frame.Load() == target {
+	for i := range slots {
+		if slots[i].frame.Load() == target {
 			n++
 		}
 	}
@@ -93,8 +97,12 @@ func (c *Cache) slotPinCount(index int) uint32 {
 
 func (c *Cache) hasSlotPin(index int) bool {
 	target := uint32(index + 1)
-	for i := range c.pinSlots {
-		if c.pinSlots[i].frame.Load() == target {
+	slots := c.pinSlots[:]
+	if !c.pinContended.Load() {
+		slots = c.pinSlots[:localPinSlots]
+	}
+	for i := range slots {
+		if slots[i].frame.Load() == target {
 			return true
 		}
 	}
