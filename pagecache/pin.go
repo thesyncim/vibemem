@@ -1,18 +1,15 @@
 package pagecache
 
 import (
+	"math/rand/v2"
 	"sync/atomic"
-
-	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (
-	pinSlotUnpooledBit = 0x80
-	pinSlotMask        = 0x7f
-	unpooledProbeSlots = 4
-	unpooledMissLimit  = 8
-
-	numPinShards = 64
+	numPinShards           = 64
+	sharedPinHint          = numPinShards + 1
+	localPinSlots          = 4
+	pinContentionThreshold = 8
 
 	pinDrainSpins             = 1 << 12
 	markUnreachableDrainSpins = 32
@@ -24,59 +21,62 @@ type pinSlot struct {
 	_     [112]byte
 }
 
-var (
-	pinShardIDs  [numPinShards]uint8
-	pinShardPool = memlife.NewPool(func() *uint8 {
-		idx := pinNextShard.Add(1) & (numPinShards - 1)
-		return &pinShardIDs[idx]
-	}, nil)
-	pinNextShard atomic.Uint32
-)
-
-func init() {
-	for i := range pinShardIDs {
-		pinShardIDs[i] = uint8(i)
-	}
-}
-
-func (c *Cache) acquirePinSlot(index int) uint8 {
+// acquirePinSlot publishes index+1 in a cache-owned slot. A nonzero
+// token is the one-based slot index, owned until validation fails or the
+// lease is released. Zero selects the frame's atomic pin counter.
+func (c *Cache) acquirePinSlot(index int, hint *FrameHint) uint8 {
 	target := uint32(index + 1)
 	if !c.pinContended.Load() {
 		if c.pinSlots[0].frame.CompareAndSwap(0, target) {
-			return 1 | pinSlotUnpooledBit
+			return 1
 		}
-		return c.acquirePinSlotSlow(target)
+		return c.acquireLocalPin(target, hint)
 	}
-	return c.acquirePinSlotPooled(target)
+	return c.acquireDistributedPin(target, hint)
 }
 
-func (c *Cache) acquirePinSlotSlow(target uint32) uint8 {
-	for slotIdx := uint8(1); slotIdx < unpooledProbeSlots; slotIdx++ {
-		if c.pinSlots[slotIdx].frame.Load() == 0 &&
-			c.pinSlots[slotIdx].frame.CompareAndSwap(0, target) {
-			if c.unpooledMisses.Add(1) >= unpooledMissLimit {
+// Keep small nested reads on a few cache lines. Repeated contention
+// or a full prefix switches this cache to distributed claims.
+func (c *Cache) acquireLocalPin(target uint32, hint *FrameHint) uint8 {
+	for i := uint8(1); i < localPinSlots; i++ {
+		slot := &c.pinSlots[i]
+		if slot.frame.Load() == 0 && slot.frame.CompareAndSwap(0, target) {
+			if c.pinCollisions.Add(1) >= pinContentionThreshold {
 				c.pinContended.Store(true)
 			}
-			return (slotIdx + 1) | pinSlotUnpooledBit
+			return i + 1
 		}
 	}
 	c.pinContended.Store(true)
-	return c.acquirePinSlotPooled(target)
+	return c.acquireDistributedPin(target, hint)
 }
 
-func (c *Cache) acquirePinSlotPooled(target uint32) uint8 {
-	slotIdx := *pinShardPool.Get()
-	if c.pinSlots[slotIdx].frame.CompareAndSwap(0, target) {
-		return slotIdx + 1
-	}
-	for step := uint8(1); step <= 4; step++ {
-		alt := (slotIdx + step*17) & (numPinShards - 1)
-		if c.pinSlots[alt].frame.Load() == 0 &&
-			c.pinSlots[alt].frame.CompareAndSwap(0, target) {
-			return alt + 1
+// A private hint can reuse the same cache line on later reads. A busy
+// slot indicates a shared hint or competing reader. Stop preferring that
+// slot so a shared router hint does not serialize all its readers.
+func (c *Cache) acquireDistributedPin(target uint32, hint *FrameHint) uint8 {
+	if hint != nil {
+		token := hint.pin.Load()
+		if token == 0 {
+			token = (c.pinSequence.Add(1) & (numPinShards - 1)) + 1
+			hint.pin.CompareAndSwap(0, token)
+		}
+		if token != sharedPinHint {
+			if c.pinSlots[token-1].frame.CompareAndSwap(0, target) {
+				return uint8(token)
+			}
+			hint.pin.CompareAndSwap(token, sharedPinHint)
 		}
 	}
-	pinShardPool.Put(&pinShardIDs[slotIdx])
+	// The random starting point only distributes contention. A successful
+	// CAS owns the pin. The odd stride visits five distinct slots.
+	start := uint8(rand.Uint32())
+	for step := uint8(0); step < 5; step++ {
+		i := (start + step*17) & (numPinShards - 1)
+		if c.pinSlots[i].frame.CompareAndSwap(0, target) {
+			return i + 1
+		}
+	}
 	return 0
 }
 
@@ -142,7 +142,7 @@ func (c *Cache) tryPinReady(hash uint64, key Key, lease *Lease) bool {
 		if frame == nil || frame.offset.Load() != key.Offset || frame.generation.Load() != key.Generation {
 			continue
 		}
-		if c.tryPinFrameReadyActive(index, frame, key, lease) {
+		if c.tryPinFrameReadyActive(index, frame, key, lease, nil) {
 			return true
 		}
 	}
@@ -219,7 +219,7 @@ func (f *frameControl) matchKey(key *Key) bool {
 		f.lengthKind.Load() == uint64(key.Length)<<16|uint64(key.Kind)
 }
 
-func (c *Cache) tryPinFrameReady(index int, key Key, lease *Lease) bool {
+func (c *Cache) tryPinFrameReady(index int, key Key, lease *Lease, hint *FrameHint) bool {
 	if c.closing.Load() || index < 0 || index >= c.frameCount {
 		return false
 	}
@@ -227,18 +227,16 @@ func (c *Cache) tryPinFrameReady(index int, key Key, lease *Lease) bool {
 	if frame == nil {
 		return false
 	}
-	return c.tryPinFrameReadyActive(index, frame, key, lease)
+	return c.tryPinFrameReadyActive(index, frame, key, lease, hint)
 }
 
-func (c *Cache) tryPinFrameReadyActive(index int, frame *frameControl, key Key, lease *Lease) bool {
+func (c *Cache) tryPinFrameReadyActive(index int, frame *frameControl, key Key, lease *Lease, hint *FrameHint) bool {
 	epoch := frame.epoch.Load()
-	slotToken := c.acquirePinSlot(index)
+	slotToken := c.acquirePinSlot(index, hint)
 	usedSlot := slotToken != 0
 	var slot *pinSlot
-	var slotIdx uint8
 	if usedSlot {
-		slotIdx = (slotToken & pinSlotMask) - 1
-		slot = &c.pinSlots[slotIdx]
+		slot = &c.pinSlots[slotToken-1]
 	} else {
 		if frame.pins.Add(1) == 0 {
 			frame.pins.Add(^uint32(0))
@@ -249,9 +247,6 @@ func (c *Cache) tryPinFrameReadyActive(index int, frame *frameControl, key Key, 
 		frame.state.Load() != frameReady || !frame.matchKey(&key) {
 		if usedSlot {
 			slot.frame.Store(0)
-			if slotToken&pinSlotUnpooledBit == 0 {
-				pinShardPool.Put(&pinShardIDs[slotIdx])
-			}
 			if !c.framePinned(index, frame) && frame.flags.Load()&frameFlagDoomed != 0 {
 				c.releaseDoomedAny(index)
 			}
@@ -402,11 +397,7 @@ func (c *Cache) releaseWithSlot(index int, key Key, epoch uint64, slotToken uint
 		return
 	}
 	if slotToken != 0 {
-		slotIdx := (slotToken & pinSlotMask) - 1
-		c.pinSlots[slotIdx].frame.Store(0)
-		if slotToken&pinSlotUnpooledBit == 0 {
-			pinShardPool.Put(&pinShardIDs[slotIdx])
-		}
+		c.pinSlots[slotToken-1].frame.Store(0)
 		if frame.flags.Load()&frameFlagDoomed == 0 {
 			return
 		}

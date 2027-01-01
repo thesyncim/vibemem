@@ -62,11 +62,13 @@ type Key struct {
 
 func identityKey(key Key) Key { return key }
 
-// FrameHint caches the last observed frame index for a hot Key. A hint never
-// grants access by itself: AcquireHinted verifies epoch, ready state, and full
-// Key equality under the seqlock pin protocol.
+// FrameHint caches the frame index for a hot key. Give each reader its
+// own hint for locality. Sharing and resetting a hint are also safe. A
+// hint owns no pins. AcquireHinted validates the epoch, state and full key
+// under a new pin before returning a lease.
 type FrameHint struct {
 	slot atomic.Uint32 // 0 = unset, frameIndex+1 = hint
+	pin  atomic.Uint32 // 0 = unset, one-based preferred slot or sharedPinHint
 }
 
 // Store records frame index in h.
@@ -93,6 +95,7 @@ func (h *FrameHint) Load() int {
 func (h *FrameHint) Reset() {
 	if h != nil {
 		h.slot.Store(0)
+		h.pin.Store(0)
 	}
 }
 
@@ -397,8 +400,9 @@ type Cache struct {
 	prefetchClosed     atomic.Bool
 	prefetchCloseOnce  sync.Once
 	workers            sync.WaitGroup
+	pinSequence        atomic.Uint32
 	pinContended       atomic.Bool
-	unpooledMisses     atomic.Uint32
+	pinCollisions      atomic.Uint32
 	pinSlots           [numPinShards]pinSlot
 }
 
@@ -564,7 +568,7 @@ func (c *Cache) AcquireHinted(key Key, hint *FrameHint) (Lease, error) {
 		return Lease{}, err
 	}
 	var lease Lease
-	if idx := hint.Load(); idx >= 0 && c.tryPinFrameReady(idx, key, &lease) {
+	if idx := hint.Load(); idx >= 0 && c.tryPinFrameReady(idx, key, &lease, hint) {
 		return lease, nil
 	}
 	lease, err := c.Acquire(key)

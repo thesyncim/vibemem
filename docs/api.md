@@ -354,6 +354,16 @@ Zero CGO, zero `"unsafe"`. Backed by `arenapool`, `memlife.NewPool`, and a bound
   - `(*Cache).Stats() Stats` / `Close() error` / `CloseDiscard() error`
 - `type Lease struct` — single-owner handle (`Key`, `FrameIndex`, `Epoch`, `Payload`, `Page`, `Sidecar`, `SetSidecar`, `Release`, `Close`).
 
+For repeated reads, keep a `FrameHint` per reader. Sharing one hint
+across readers is safe. `Reset` clears the cached index and preferred
+slot without affecting any existing lease.
+
+A page lease keeps its frame pinned until `Release` or `Close`. Transfer
+the lease to another goroutine only after the current owner stops using
+it. Release exactly once and keep no page or payload slices afterward.
+A failed acquisition leaves no pin. `Cache.Close` returns `ErrPinned`
+while leases remain. Release them and retry close.
+
 ---
 
 # Package `extsort`
