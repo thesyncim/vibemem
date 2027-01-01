@@ -186,7 +186,19 @@ Package `github.com/thesyncim/vibemem/arenapool` caches exact-size anonymous `mm
 Package `github.com/thesyncim/vibemem/pagecache` is a zero-`unsafe`, fixed-budget buffer pool built over `arenapool` and `memlife.NewPool`:
 
 - **Pointer-free frame directory**: Frames (`frameControl`, <= 88 bytes, zero Go pointers) live in lazy 256-slot blocks so small working sets on large `ResidentBytes` budgets allocate minimal metadata. Parsed user metadata attaches via separate lazy `sidecarBlock` atomic pointers checked by frame epoch.
-- **Lock-free Add-first seqlock pinning**: Readers announce a pin in one of 64 128-byte-strided `pinSlot` shards (pooled via `memlife.NewPool`), then verify `epoch`, `frameReady`, and full `Key`. Destroyers bump `epoch` and drain transient announcements via bounded spin before mutating or recycling a frame.
+- **Page pins** use 64 slots spaced 128 bytes apart inside the cache.
+  A reader tries the first four slots while contention is low. Under
+  contention a reader with its own frame hint first tries the same slot
+  on successive reads. A busy preferred slot disables this preference
+  until hint reset. Without a preference, the reader picks a random start
+  and tries up to five slots at a stride of 17. Each hint holds a 32-bit
+  frame number and a 32-bit preference. Neither field owns a pin.
+  A successful compare-and-swap publishes the frame number in the slot.
+  If every probe misses, the reader increments the frame's pin counter.
+  Both paths validate the epoch, ready state and full key before lending
+  page bytes. Failure drops the claim immediately. A successful claim
+  belongs to the lease until release, even across collections. Retirement
+  checks both the slots and the counter before recycling the frame.
 - **Exact-span zone allocator**: `blockAllocator` partitions the arena into `MaxPageSize` zones segregated by small (`< 4` quanta) vs large spans, using lazy 256-slot narrow (`uint16`) or wide (`uint32`) block arrays and coalescing strictly within zone boundaries.
 - **S3-FIFO + CLOCK eviction**: Scan-resistant `small` and `main` epoch-tagged rings with an open-addressed ghost table promote returning pages directly to `main`; a 2-bit saturating frequency counter avoids atomic RMWs once hot. Multi-quantum extents use bounded exact-span victim window scoring.
   The cache owns 3,200 bytes of inline storage for two 64-entry rings and a 128-entry ghost directory with a 256-slot index. The first zone allocator block is reserved alongside the first 256 frames at construction. Additional blocks and larger queues grow on demand. Compaction visits the original ring length, requeuing each valid entry after removing it. This preserves logical order through wraparound.

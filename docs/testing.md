@@ -125,6 +125,7 @@ Under `go test -tags memguard -v -count=1 ./...`, each failure mode spawns an is
 ### Fixed-Budget Buffer Pool (`pagecache/`)
 
 - `cache_test.go` — `TestFrameControlPointerFreeAndCompact` (pointer-free + `<= 88 B`), `TestCacheAcquireHintedSidecarAndPrefetch`, `TestCacheCoalescesConcurrentMisses`, `TestCacheDirtyZonesInPlaceCanonicalAndReclaim`, `TestCacheS3FIFOScanResistance`, `TestCacheDiscardDirtyAndRefusalDiagnostic`, `BenchmarkCacheHotReadParallel`.
+- `pin_test.go` checks the first contended acquisition after two collections, a failed key check, hint reset with active leases, and retirement with more leases than slots. `BenchmarkContendedPinAfterGC` includes the two collections in each iteration. Use `BenchmarkCacheHotReadParallel` for reader-local hints and `BenchmarkPinSharing` for a shared hint and direct lookup without a hint.
 - `batch_test.go` checks whole-batch prefetch validation, queue ownership, deferred retirement under an active lease and zero-allocation demand misses in a bounded working set.
 - `directory_test.go` exhausts rotations and stale-entry masks in an eight-slot ring and verifies ghost growth at the first wrap. `BenchmarkFirstGhost` resets the eviction metadata and inserts a single ghost. `BenchmarkDemandMiss` scans 1,024 pages through a 256-page cache after metadata growth.
 - `blocks_fuzz_test.go` — `FuzzBlockAllocator` (zone boundaries, no double allocation, full reclamation).

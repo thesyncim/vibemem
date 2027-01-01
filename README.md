@@ -160,6 +160,16 @@ On an Apple M4 Max with Go 1.27.0, eight single-CPU samples of
 inline for its initial queues and ghost directory. Construction, larger
 working sets, and worker startup have separate allocation costs.
 
+On the same machine, eight single-CPU samples of
+`BenchmarkContendedPinAfterGC` measured **0 B/op and 0 allocs/op**
+with eight outstanding page leases and two forced collections per
+iteration. The test covers the first acquisition and release after
+the collections. A cache owns 64 pin slots for its lifetime. Each
+8-byte `FrameHint` can remember a preferred slot. Use a hint per reader
+for hot keys. Sharing one hint or omitting it is safe but can increase
+cache-line traffic under contention. See the [pin tests](docs/testing.md#fixed-budget-buffer-pool-pagecache)
+for separate throughput measurements.
+
 ### GC Impact
 
 On Unix each extent stores its slot table in the same anonymous mapping as its payload. The first descriptor per bin fits inside the allocator. Reusing established bins with `AllocWithShard` avoids Go heap allocation on the normal path. Allocator construction, directory growth, the large-allocation map, automatic shard selection after pool eviction, diagnostics and non-Unix fallback can allocate. Use [LocalSlab](docs/api.md#localslab) for fixed-capacity single-owner workers.
