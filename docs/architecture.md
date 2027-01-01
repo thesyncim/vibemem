@@ -153,7 +153,7 @@ Package `github.com/thesyncim/vibemem/spill` keeps working sets in unlinked scra
 
 Package `github.com/thesyncim/vibemem/scratchlease` provides zero-`unsafe`, bounded idle pools where a checked-out buffer always belongs to a single caller:
 
-- **`Pool[T]`**: 8 lock-free `atomic.Pointer[T]` slots spaced at 128-byte stride (`[120]byte` padding) to avoid false sharing on Apple Silicon and x86 prefetcher pairs.
+- **`Pool[T]`**: 32 lock-free `atomic.Pointer[T]` slots spaced at 128-byte stride (`[120]byte` padding) to avoid false sharing on Apple Silicon and x86 prefetcher pairs.
 - **`Elastic[T]`**: mutex-protected LIFO stack caching up to 64 idle buffers — 8 inline slots plus a lazily allocated `[56]*T` overflow block on the ninth idle return.
 - **`WithFirst[T]`**: pairs one inline `T` buffer (acquired via CAS) with an `Elastic[T]` spare stack. `Release` zeroes the buffer and records nil or duplicate inline releases under `memlife.TagScratchLease`.
 
