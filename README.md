@@ -24,7 +24,7 @@ A pure-Go, zero-CGO off-heap memory management suite modeled on `jemalloc`, with
 | `github.com/thesyncim/vibemem` | None | Sharded `jemalloc`-style off-heap allocator (`Allocator`, `Lease`, `Handle`, `LocalSlab`, `Slab`, `TieredSlab`, `ByteVec`) |
 | `github.com/thesyncim/vibemem/memlife` | None | Tag-based lifecycle/leak tracking, `Backend`/`Arena`/`Region`, `VibeMemBackend`, `MmapBackend`, `HeapBackend`, `OffHeapSlab`, `TieredSlab`, `ByteVec`, `Pool`/`BytePool` |
 | `github.com/thesyncim/vibemem/spill` | 2 Unix files | Unlinked scratch `File` with `mmap`-backed `Log`, `Array`, `Index`, and unmapped `Scratch` (zero-page retired address pool) |
-| `github.com/thesyncim/vibemem/scratchlease` | None | Bounded, single-owner scratch buffer pools: `Pool[T]` (8 cache-line-padded atomic slots), `Elastic[T]` (up to 64 stacked buffers), and `WithFirst[T]` (inline + elastic spare) |
+| `github.com/thesyncim/vibemem/scratchlease` | None | Bounded, single-owner scratch buffer pools: `Pool[T]` (32 cache-line-padded atomic slots), `Elastic[T]` (up to 64 stacked buffers), and `WithFirst[T]` (inline + elastic spare) |
 | `github.com/thesyncim/vibemem/storemem` | None | Pointer-free anonymous `mmap` metadata `Block` (`Allocate`, `MappedBytes`) with Go-heap fallback on non-Unix platforms and `memlife` tracking |
 | `github.com/thesyncim/vibemem/arena` | None | Zero-`unsafe` immutable-slab `ByteSlabArena` (optional `memlife.TieredSlab` off-heap leasing) and generational slice recycler `GenPool[T]` (`ChunkCap`) |
 | `github.com/thesyncim/vibemem/arenapool` | 1 Unix file | Pooled exact-size anonymous `mmap` arenas (3..128 MiB) with `mincore` resident-only scrubbing, FIFO eviction, `MADV_DONTNEED` reclamation, and `memlife` tracking |

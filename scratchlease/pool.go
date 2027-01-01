@@ -13,10 +13,10 @@ type poolSlot[T any] struct {
 	_   [120]byte // 128-byte stride prevents false sharing on Apple Silicon and x86 prefetcher pairs
 }
 
-// Pool retains up to eight idle pointers. Its zero value is empty.
+// Pool retains up to 32 idle pointers. Its zero value is empty.
 // Like sync.Pool it must not be copied after first use.
 type Pool[T any] struct {
-	idle [8]poolSlot[T]
+	idle [32]poolSlot[T]
 }
 
 // Get takes an idle buffer or returns nil without waiting.

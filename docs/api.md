@@ -250,7 +250,7 @@ Package import path: `github.com/thesyncim/vibemem/scratchlease`
 
 All types are safe for concurrent use; do not copy after first use.
 
-- `type Pool[T any] struct` — up to 8 idle pointers in 128-byte-strided atomic slots.
+- `type Pool[T any] struct` — up to 32 idle pointers in 128-byte-strided atomic slots.
   - `(*Pool[T]).Get() *T` — returns an idle buffer or `nil`.
   - `(*Pool[T]).Put(t *T) bool` — returns `false` for `nil` or full pool.
 - `type Elastic[T any] struct` — LIFO stack of up to 64 idle pointers (8 inline + lazy 56 overflow).
