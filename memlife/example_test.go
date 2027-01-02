@@ -123,3 +123,48 @@ func ExampleTieredSlab() {
 	// val=tiered len=48 offheap=true
 	// after=0
 }
+
+func ExampleTypedLease() {
+	ts, err := memlife.NewTieredSlab(memlife.TagQueryScratch, []memlife.SlabTier{
+		{Size: 256, Capacity: 2},
+	}, false)
+	if err != nil {
+		panic(err)
+	}
+	defer ts.Close()
+
+	lease, vals := memlife.AcquireTyped[int64](ts, 4)
+	for i := range vals {
+		vals[i] = int64(i+1) * 10
+	}
+	fmt.Printf("len=%d sum=%d offheap=%t\n", lease.Len(), vals[0]+vals[1]+vals[2]+vals[3], lease.IsOffHeap())
+
+	lease.Release()
+	fmt.Printf("valid=%t len=%d\n", lease.Valid(), lease.Len())
+	// Output:
+	// len=4 sum=100 offheap=true
+	// valid=false len=0
+}
+
+func ExampleLeaseGroup() {
+	ts, err := memlife.NewTieredSlab(memlife.TagQueryScratch, []memlife.SlabTier{
+		{Size: 256, Capacity: 4},
+	}, false)
+	if err != nil {
+		panic(err)
+	}
+	defer ts.Close()
+
+	var group memlife.LeaseGroup
+	_, raw := group.AcquireBytes(ts, 16)
+	copy(raw, "ok")
+	nums := memlife.GroupAcquireTyped[int64](&group, ts, 3)
+	nums[0], nums[1], nums[2] = 1, 2, 3
+	fmt.Printf("count=%d msg=%s sum=%d\n", group.Len(), string(raw[:2]), nums[0]+nums[1]+nums[2])
+
+	group.ReleaseAll()
+	fmt.Printf("after=%d\n", group.Len())
+	// Output:
+	// count=2 msg=ok sum=6
+	// after=0
+}

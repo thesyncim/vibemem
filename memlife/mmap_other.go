@@ -15,6 +15,13 @@ func NewMmapBackend() Backend { return &MmapBackend{} }
 // Name returns "mmap-fallback".
 func (*MmapBackend) Name() string { return "mmap-fallback" }
 
+func roundUpPageSize(size int) (int, error) {
+	if size < 0 {
+		return 0, ErrInvalidSize
+	}
+	return size, nil
+}
+
 func mmapAlloc(tag Tag, size int) ([]byte, error) {
 	if size < 0 {
 		return nil, ErrInvalidSize

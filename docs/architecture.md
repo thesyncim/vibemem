@@ -129,7 +129,7 @@ Package `github.com/thesyncim/vibemem/memlife` provides a pluggable allocator in
   - `HeapBackend` — Go byte slices; serves as fallback and executable contract reference.
   - `MmapBackend` — anonymous page-rounded `syscall.Mmap` mappings on Unix (heap fallback on `!unix`).
   - `VibeMemBackend` — delegates `Alloc` and `NewArena` to a sharded `*vibemem.Allocator`, exposing `Purge()` and `Stats()`. Closing the backend purges empty extents immediately. Outstanding regions and arenas remain usable. Their final release triggers another purge to reclaim newly empty extents and guard quarantine entries.
-- **Tagged pools and structures**: `Pool[T]` (bounded generic `sync.Pool` wrapper with `reset` drop hook), `BytePool` (zero-boxing `*[]byte` pool using `vibekit/bufpoison` on return), `OffHeapSlab`, `TieredSlab`, and `ByteVec` (all charged to `memlife.Tag`).
+- **Tagged pools and structures**: `Pool[T]` (bounded generic `sync.Pool` wrapper with `reset` drop hook), `BytePool` (zero-boxing `*[]byte` pool using `vibekit/bufpoison` on return), `OffHeapSlab`, `TieredSlab` (with bounded inline FIFO idle pool for 1..256 MiB analytical mmap spills, capped at 512 MiB / 16 entries), `TypedLease[T]` (sole file importing `unsafe` in `memlife/typed_lease.go` to project aligned `SlabLease` buffers as `[]T`), `LeaseGroup` (8 inline `SlabLease` slots + overflow slice with LIFO `ReleaseAll()`), and `ByteVec` (all charged to `memlife.Tag`).
 
 ## Disk-Backed Scratch Spilling (`spill`)
 

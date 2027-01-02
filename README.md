@@ -3,7 +3,7 @@
 A pure-Go, zero-CGO off-heap memory management suite modeled on `jemalloc`, with lifecycle tracking (`memlife`), mmap-backed scratch spilling (`spill`), bounded scratch buffer leasing (`scratchlease`), anonymous metadata blocks (`storemem`), immutable slab arenas / generational slice recyclers (`arena`), pooled anonymous mmap arenas (`arenapool`), a fixed-budget S3-FIFO/CLOCK buffer pool (`pagecache`), an external merge-sort engine (`extsort`), cache-line-isolated generation leases and dirty-set reconciliation (`genlease`), pointer-free arena-backed key/value interning (`intern`), and restartable online generation-migration primitives (`genmigrate`).
 
 - **Zero CGO** across all packages
-- **Zero `"unsafe"` imports** in `vibemem`, `memlife`, `scratchlease`, `storemem`, `arena`, `pagecache`, `extsort`, `genlease`, `intern`, and `genmigrate`; `spill` isolates `"unsafe"` to 2 Unix `mmap` files (`spill/mmap_unix.go`, `spill/trim_darwin.go`), and `arenapool` isolates `"unsafe"` to `arenapool/pool_unix.go` (`mincore` + pointer identity)
+- **Zero `"unsafe"` imports** in `vibemem`, `scratchlease`, `storemem`, `arena`, `pagecache`, `extsort`, `genlease`, `intern`, and `genmigrate`; `memlife` isolates `"unsafe"` to 1 file (`memlife/typed_lease.go`, encapsulating `unsafe.Slice` for `TypedLease[T]`), `spill` isolates `"unsafe"` to 2 Unix `mmap` files (`spill/mmap_unix.go`, `spill/trim_darwin.go`), and `arenapool` isolates `"unsafe"` to `arenapool/pool_unix.go` (`mincore` + pointer identity)
 - **Minimal dependencies**: `golang.org/x/sys` (`v0.51.0`), `github.com/thesyncim/vibekit` (`v0.10.0`, `bufpoison`, `holepunch`, `pagechecksum`, `pageio`), `github.com/thesyncim/vibejson` (`v0.11.1`, `x/byteview`, `x/keyhash`)
 - **GC-invisible storage**: anonymous `mmap` extents on Unix (Go-heap fallback on `!unix`)
 - **OS RSS reclamation**: `munmap` on idle extent decay, `Purge()`, and `Close()`
@@ -22,7 +22,7 @@ A pure-Go, zero-CGO off-heap memory management suite modeled on `jemalloc`, with
 | Package | `unsafe` | Purpose |
 | --- | --- | --- |
 | `github.com/thesyncim/vibemem` | None | Sharded `jemalloc`-style off-heap allocator (`Allocator`, `Lease`, `Handle`, `LocalSlab`, `Slab`, `TieredSlab`, `ByteVec`) |
-| `github.com/thesyncim/vibemem/memlife` | None | Tag-based lifecycle/leak tracking, `Backend`/`Arena`/`Region`, `VibeMemBackend`, `MmapBackend`, `HeapBackend`, `OffHeapSlab`, `TieredSlab`, `ByteVec`, `Pool`/`BytePool` |
+| `github.com/thesyncim/vibemem/memlife` | 1 file | Tag-based lifecycle/leak tracking, `Backend`/`Arena`/`Region`, `VibeMemBackend`, `MmapBackend`, `HeapBackend`, `OffHeapSlab`, `TieredSlab` (with bounded 1..256 MiB warm spill pool), `TypedLease[T]`, `LeaseGroup`, `ByteVec`, `Pool`/`BytePool` |
 | `github.com/thesyncim/vibemem/spill` | 2 Unix files | Unlinked scratch `File` with `mmap`-backed `Log`, `Array`, `Index`, and unmapped `Scratch` (zero-page retired address pool) |
 | `github.com/thesyncim/vibemem/scratchlease` | None | Bounded, single-owner scratch buffer pools: `Pool[T]` (32 cache-line-padded atomic slots), `Elastic[T]` (up to 64 stacked buffers), and `WithFirst[T]` (inline + elastic spare) |
 | `github.com/thesyncim/vibemem/storemem` | None | Pointer-free anonymous `mmap` metadata `Block` (`Allocate`, `MappedBytes`) with Go-heap fallback on non-Unix platforms and `memlife` tracking |
