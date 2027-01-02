@@ -11,7 +11,7 @@ on:
     inputs:
       baseline:
         description: Git revision for the comparison
-        default: v0.4.1
+        default: v0.4.2
         required: true
 
 permissions:
@@ -24,7 +24,7 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,13 +42,42 @@ jobs:
           go version
           git log -1 --oneline
           go test -c -o "$RUNNER_TEMP/head.test" .
-          # v0.3.5 predates the two reported Arm regressions. The handoff
+          # Keep the release before v0.4.2 as a third reference. The handoff
           # and completion benchmarks are identical in all three trees.
-          git worktree add --detach "$RUNNER_TEMP/legacy" v0.3.5
+          git worktree add --detach "$RUNNER_TEMP/legacy" v0.4.1
           cd "$RUNNER_TEMP/legacy"
           go test -c -o "$RUNNER_TEMP/legacy.test" .
           cd "$RUNNER_TEMP/base"
           go test -c -o "$RUNNER_TEMP/base.test" .
+          # Build a separate copy of the exact trace with full writes.
+          # Keep the original timed binaries independent of the copy case.
+          for rev in head base; do
+            if [ "$rev" = head ]; then cd "$GITHUB_WORKSPACE"; else cd "$RUNNER_TEMP/base"; fi
+            python3 - "$RUNNER_TEMP" <<'PY'
+          import json, pathlib, sys
+          tmp = pathlib.Path(sys.argv[1])
+          path = pathlib.Path('worker_bench_test.go').resolve()
+          src = path.read_text()
+          name = 'func BenchmarkWorkerSessionChurn('
+          before, sep, body = src.partition(name)
+          touch = 'p[0], p[size-1] = 1, 2'
+          if not sep or body.count(touch) != 1:
+              raise SystemExit('Review the full-copy trace against WorkerSessionChurn')
+          body = body.replace(touch, 'copy(p, workerCopySource[:size])')
+          out = tmp / 'worker_bench_test.go'
+          out.write_text(before + 'func BenchmarkWorkerSessionCopy(' + body + """
+          var workerCopySource = func() [65536]byte {
+              var src [65536]byte
+              for i := range src {
+                  src[i] = byte(i*113 + i/256 + 7)
+              }
+              return src
+          }()
+          """)
+          (tmp / 'copy.json').write_text(json.dumps({'Replace': {str(path): str(out)}}))
+          PY
+            go test -c -overlay="$RUNNER_TEMP/copy.json" -o "$RUNNER_TEMP/$rev-copy.test" .
+          done
       - name: Compare on the same VM
         working-directory: ${{ runner.temp }}
         run: |
@@ -107,6 +136,17 @@ jobs:
                   print(f'focus={pair+1} {rev} idle={idle():.1%}')
                   subprocess.run(['./'+rev+'.test','-test.run=^$','-test.cpu=4',
                                   '-test.benchtime=1s','-test.benchmem','-test.bench='+focus], check=True)
+          for pair in range(8):
+              for rev in (('head','base') if pair%2 == 0 else ('base','head')):
+                  print(f'copy={pair+1} {rev} idle={idle():.1%}')
+                  out = subprocess.check_output(['./'+rev+'-copy.test','-test.run=^$',
+                        '-test.cpu=4,16','-test.benchtime=500ms','-test.benchmem',
+                        '-test.bench=^BenchmarkWorkerSessionCopy$'], text=True)
+                  print(out)
+                  for row in out.splitlines():
+                      if row.startswith('Benchmark'):
+                          fields = row.split()
+                          results[fields[0], 'ns/op', rev].append(float(fields[fields.index('ns/op')-1]))
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               print('### Median timings\n\n|Benchmark|Unit|Base|Head|\n|---|---|---:|---:|',file=summary)
               for case, unit in sorted({k[:2] for k in results}):

@@ -64,12 +64,12 @@ func TestWorkerHandlePrefixAndFreeLinks(t *testing.T) {
 // Check the worst case per block. Comparing a single benchmark's peak
 // would miss growth for sparse configurations or partially filled blocks.
 func TestWorkerMemoryBudget(t *testing.T) {
-	limit := uintptr(3432)
+	limit := uintptr(3424)
 	if bits.UintSize == 32 {
 		limit = 2236
 	}
 	if w, q := reflect.TypeFor[Worker]().Size(), reflect.TypeFor[ReturnQueue]().Size(); w > limit || q > 2176 {
-		t.Fatalf("control storage exceeds v0.4.1: worker %d, queue %d", w, q)
+		t.Fatalf("control storage exceeds v0.4.2: worker %d, queue %d", w, q)
 	}
 	if bits.UintSize != 64 {
 		return
@@ -210,5 +210,104 @@ func TestWorkerAccountingWrap(t *testing.T) {
 	}
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Exercise every bit pair with neighbors at different saturation levels.
+func TestWorkerStreamScores(t *testing.T) {
+	var w Worker
+	c := workerConfig(64, 2)
+	c.Adaptive = true
+	if err := w.InitFixed(c); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	var want [256]uint8
+	for step := range 256 * 8 {
+		stream := uint8(step * 131)
+		h, _, err := w.AllocFor(stream, 43)
+		if err != nil {
+			t.Fatal(step, err)
+		}
+		if (step/256+int(stream))%5 < 2 {
+			w.AdvanceEpoch()
+			w.AdvanceEpoch()
+			want[stream] = min(3, want[stream]+2)
+		} else if want[stream] > 0 {
+			want[stream]--
+		}
+		if err := w.Free(h); err != nil {
+			t.Fatal(step, err)
+		}
+		for id, score := range want {
+			if got := w.score(uint8(id)); got != score {
+				t.Fatalf("step %d stream %d changed score %d to %d, want %d", step, stream, id, got, score)
+			}
+		}
+	}
+}
+
+// Class records and placement state are embedded in Worker. A slice or
+// pointer in either record would add a GC root slot for every class.
+func TestWorkerClassStorage(t *testing.T) {
+	for _, typ := range []reflect.Type{reflect.TypeFor[workerClass](), reflect.TypeFor[workerRange]()} {
+		if typ.Size() > 32 {
+			t.Fatalf("%v uses %d bytes", typ, typ.Size())
+		}
+		for field := range typ.NumField() {
+			f := typ.Field(field)
+			switch f.Type.Kind() {
+			case reflect.Int, reflect.Uint32, reflect.Uint64:
+			default:
+				t.Fatalf("%v.%s must stay a scalar, got %v", typ, f.Name, f.Type)
+			}
+		}
+	}
+	for _, adaptive := range []bool{false, true} {
+		c := WorkerConfig{ID: 255, Adaptive: adaptive}
+		c.Slots[0], c.Slots[3], c.Slots[7] = 3, 5, 7
+		p, m, _ := c.Layout()
+		region := make([]byte, p+m+2)
+		region[0], region[len(region)-1] = 37, 41
+		var w Worker
+		if err := w.InitRegion(c, region[1:]); err != nil {
+			t.Fatal(err)
+		}
+		var handles []WorkerHandle
+		off := 0
+		for class, n := range c.Slots {
+			if n == 0 {
+				continue
+			}
+			if int(w.classes[class].meta) != off {
+				t.Fatalf("class %d starts at %d, want %d", class, w.classes[class].meta, off)
+			}
+			for i := range n {
+				h, _, err := w.AllocFor(uint8(i), sizeClassTable[class])
+				if err != nil {
+					t.Fatal(err)
+				}
+				handles = append(handles, h)
+				_, slot := w.slot(h)
+				if &slot[0] != &region[p+1+off] {
+					t.Fatalf("class %d slot %d", class, i)
+				}
+				off += 1 << w.shift
+			}
+		}
+		if off != m {
+			t.Fatalf("covered %d of %d bytes", off, m)
+		}
+		for _, h := range handles {
+			if err := w.Free(h); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if region[0] != 37 || region[len(region)-1] != 41 {
+			t.Fatal("guard byte changed")
+		}
 	}
 }

@@ -267,15 +267,15 @@ func TestWorkerBlockArithmetic(t *testing.T) {
 		}
 		w.layout(c, workerBlockTarget(p, NumSizeClasses))
 		var next uint32
-		for _, b := range w.classes {
-			if b.blockBase != next {
+		for class, b := range w.classes {
+			if w.ranges[class].blockBase != next {
 				t.Fatal("overlapping directory", next, b)
 			}
 			for first := uint32(0); first < b.limit; first += b.blockSlots {
 				end := min(first+b.blockSlots, b.limit)
 				for _, i := range []uint32{first, end - 1} {
 					block := b.block(i)
-					if block != i/b.blockSlots || b.blockBase+block != next || next >= workerBlocks {
+					if block != i/b.blockSlots || w.ranges[class].blockBase+block != next || next >= workerBlocks {
 						t.Fatal(i, block, b)
 					}
 					if int(i)*b.stride+b.blockBias(block) != b.skew(block)+int(i-first)*b.stride {
@@ -590,6 +590,59 @@ func TestReturnQueuePausedLaneReuse(t *testing.T) {
 			if n, err := w.Drain(); err != nil || n != count {
 				t.Fatal(id, round, n, err)
 			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Exercise the carry out of the live bit with the largest request,
+// a nonzero route in the mixed case and a generation that must skip zero.
+func TestWorkerGenerationCarry(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		c := workerConfig(MaxSizeClassBytes, 2)
+		c.ID = 255
+		if mixed {
+			c.Slots[0] = 1
+		}
+		var w Worker
+		if err := w.Init(c); err != nil {
+			t.Fatal(err)
+		}
+		h, _, err := w.Alloc(MaxSizeClassBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, renew := range []bool{true, false} {
+			_, slot := w.slot(h)
+			binary.LittleEndian.PutUint32(slot[4:], ^uint32(0))
+			old := h | WorkerHandle(workerGenMask)
+			var p []byte
+			if renew {
+				h, p, err = w.Reissue(old)
+			} else {
+				if err := w.Free(old); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := w.Trim(); err != nil {
+					t.Fatal(err)
+				}
+				h, p, err = w.Alloc(MaxSizeClassBytes)
+			}
+			if err != nil || h>>32 != 1 || uint32(h) != uint32(old) || len(p) != MaxSizeClassBytes {
+				t.Fatalf("mixed=%t renew=%t h=%x size=%d err=%v", mixed, renew, h, len(p), err)
+			}
+			if err := w.Free(old); err != ErrDoubleFree {
+				t.Fatal("old generation", err)
+			}
+			p[0], p[len(p)-1] = 17, 73
+			if b, ok := w.Bytes(h); !ok || b[0] != 17 || b[len(b)-1] != 73 {
+				t.Fatal("invalid route")
+			}
+		}
+		if err := w.Free(h); err != nil {
+			t.Fatal(err)
 		}
 		if err := w.Close(); err != nil {
 			t.Fatal(err)

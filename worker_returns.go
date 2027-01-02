@@ -110,11 +110,15 @@ func (q *ReturnQueue) SubmitOne(h WorkerHandle) error {
 // Generations are checked by Drain. ErrReturnsFull leaves ownership with
 // the sender. Submissions are unordered and never wait for the owner.
 func (q *ReturnQueue) Submit(handles []WorkerHandle) error {
-	if q == nil {
-		return ErrClosed
-	}
 	if len(handles) == 1 {
 		return q.SubmitOne(handles[0])
+	}
+	return q.submitMany(handles)
+}
+
+func (q *ReturnQueue) submitMany(handles []WorkerHandle) error {
+	if q == nil {
+		return ErrClosed
 	}
 	if len(handles) == 0 || len(handles) > ReturnBatchSize {
 		return ErrInvalidSize
@@ -188,7 +192,7 @@ func (w *Worker) Drain() (int, error) {
 			// The snapshot owns the whole message. No producer can change
 			// this nonzero word, so a plain atomic store releases the lane.
 			q.front.Store(0)
-			if err := w.Free(WorkerHandle(msg)); err != nil {
+			if err := w.freeReturned(WorkerHandle(msg)); err != nil {
 				return 0, err
 			}
 			return 1, nil
@@ -201,7 +205,7 @@ func (w *Worker) drainMany(q *ReturnQueue, msg, pending uint64) (int, error) {
 	var first error
 	n := 0
 	consume := func(h WorkerHandle) {
-		if err := w.Free(h); err == nil {
+		if err := w.freeReturned(h); err == nil {
 			n++
 		} else if first == nil {
 			first = err
